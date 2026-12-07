@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: MIT
 # Author: Krzysztof Zielinski <https://github.com/kzielins>
 set -euo pipefail
-VERSION="2.2.9"
+VERSION="2.3.0"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 source "${PKG_DIR}/lib/discovery.sh"; load_saved_state
 LANG_CODE="${USB_IMAGER_LANG:-${SAVED_LANG:-en}}"; HOST=""; SSH_USER=""; USER_EXPLICIT=0; DEVICE=""; OUT_DIR=""
 EXECUTE=0; YES_FLAG=0; USB_ONLY=1; OS_ONLY=0; ALL_USB=0; AUTO_UNMOUNT=0; MODE="raw"; MAX_FILE_SIZE=""; EXCLUDE_PATTERN=""; KEEP_BACKUPS=3; COMPRESSOR="zstd"; SCAN_DEPTH=3
+IMAGE_FORMAT="auto"; QCOW2_COMP="zlib"; VERIFY="content"; VM_NAS="NAS"; IMAGE_FORMAT_RESOLVED="stream"; INSPECT_KV=""
 usage() {
   cat << 'USAGE'
 Usage: usb-disk-imager [OPTIONS]
@@ -23,6 +24,14 @@ Usage: usb-disk-imager [OPTIONS]
       --all-usb               Process all external USB devices
       --os-only               Only USB drives with detected Windows/Linux/macOS
       --auto-unmount          Safely unmount external USB partitions if mounted
+      --image-format <auto|qcow2|stream>
+                              raw mode output: qcow2 = internally compressed .qcow2.img that QNAP
+                              Virtualization Station boots WITHOUT unpacking (needs qemu-img on the
+                              host that reads the device); stream = legacy .img.zst/.img.gz.
+                              auto (default) = qcow2 if qemu-img is found on target, else stream
+      --qcow2-compression <zlib|zstd>  qcow2 cluster compression (default zlib; zstd needs QEMU>=5.1)
+      --verify <content|none>  qcow2: re-hash image content vs raw device SHA-256 (default content)
+      --vm-nas <label>        Label of the NAS that will run the VM (used in <image>.vm.md)
   -k, --keep <N>              Keep last N backups per device (default: 3)
   -l, --lang <en|pl>          Language: en | pl
       --execute               READ-WRITE OUTPUT: write backup image files
@@ -40,13 +49,18 @@ while [[ $# -gt 0 ]]; do
     --exclude) EXCLUDE_PATTERN="$2"; shift 2 ;; --usb-only) USB_ONLY=1; shift ;;
     --all-devices) USB_ONLY=0; shift ;; --all-usb) ALL_USB=1; shift ;; --os-only) OS_ONLY=1; shift ;;
     --auto-unmount) AUTO_UNMOUNT=1; shift ;; -k|--keep) KEEP_BACKUPS="$2"; shift 2 ;;
+    --image-format) IMAGE_FORMAT="$2"; shift 2 ;; --qcow2-compression) QCOW2_COMP="$2"; shift 2 ;;
+    --verify) VERIFY="$2"; shift 2 ;; --vm-nas) VM_NAS="$2"; shift 2 ;;
     -l|--lang) LANG_CODE="$2"; shift 2 ;; --execute) EXECUTE=1; shift ;; --dry-run) EXECUTE=0; shift ;;
     --yes) YES_FLAG=1; shift ;; -v|--version) echo "usb-disk-imager ${VERSION}"; exit 0 ;;
     -h|--help) usage; exit 0 ;; *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
   esac
 done
 if [[ -f "${PKG_DIR}/i18n/${LANG_CODE}.sh" ]]; then source "${PKG_DIR}/i18n/${LANG_CODE}.sh"; else source "${PKG_DIR}/i18n/en.sh"; fi
-source "${PKG_DIR}/lib/tui.sh"; source "${PKG_DIR}/lib/core.sh"; source "${PKG_DIR}/lib/guards.sh"
+source "${PKG_DIR}/lib/tui.sh"; source "${PKG_DIR}/lib/core.sh"; source "${PKG_DIR}/lib/guards.sh"; source "${PKG_DIR}/lib/vmdef.sh"
+case "${IMAGE_FORMAT}" in auto|qcow2|stream) ;; *) echo "Invalid --image-format: ${IMAGE_FORMAT} (auto|qcow2|stream)" >&2; exit 1 ;; esac
+case "${QCOW2_COMP}" in zlib|zstd) ;; *) echo "Invalid --qcow2-compression: ${QCOW2_COMP} (zlib|zstd)" >&2; exit 1 ;; esac
+case "${VERIFY}" in content|none) ;; *) echo "Invalid --verify: ${VERIFY} (content|none)" >&2; exit 1 ;; esac
 command -v zstd >/dev/null 2>&1 || COMPRESSOR="gzip"
 LOG_STATUS="DISABLED (not writable)"; [[ -w "${LOG_DIR}" ]] && LOG_STATUS="ACTIVE -> ${LOG_FILE}"
 LAST_RUN_SUMMARY="none (first run)"; [[ -n "${SAVED_HOST:-}" ]] && LAST_RUN_SUMMARY="${SAVED_USER:-admin}@${SAVED_HOST} |${SAVED_DEVICE:-?} (${SAVED_DEVICE_SIZE:-?}) ->${SAVED_OUT_DIR:-?}"
@@ -216,6 +230,22 @@ if [[ -z "${OUT_DIR}" ]]; then
 fi
 
 save_state
+# v2.3.0: decide output format ONCE (qemu-img must exist where the device is read).
+IMAGE_FORMAT_RESOLVED="stream"; QEMU_IMG_TARGET=""
+if [[ "${MODE}" == "raw" && "${IMAGE_FORMAT}" != "stream" ]]; then
+  if [[ "${HOST}" == "local" || "${OUT_DIR}" == remote:* ]]; then
+    QEMU_IMG_TARGET="$(detect_qemu_img_on_target || true)"
+    if [[ -n "${QEMU_IMG_TARGET}" ]]; then IMAGE_FORMAT_RESOLVED="qcow2"
+    elif [[ "${IMAGE_FORMAT}" == "qcow2" ]]; then
+      log_err "--image-format qcow2: qemu-img not found on ${HOST} (QNAP: enable Virtualization Station → /QVS/usr/bin/qemu-img). See docs/WNIOSKI-QCOW2-QNAP.md"
+      [[ "${EXECUTE}" -eq 1 ]] && exit 1
+    else log_warn "qemu-img not found on ${HOST} — using stream image (.img.zst/.img.gz). Convert later with bin/udi-to-qcow2."; fi
+  elif [[ "${IMAGE_FORMAT}" == "qcow2" ]]; then
+    log_err "--image-format qcow2 needs --out-dir remote:/... (qemu-img must run on the host that reads the device)."
+    [[ "${EXECUTE}" -eq 1 ]] && exit 1
+  fi
+fi
+log_info "Image format: requested=${IMAGE_FORMAT} resolved=${IMAGE_FORMAT_RESOLVED} ${QEMU_IMG_TARGET:+(qemu-img: ${QEMU_IMG_TARGET})}"
 HOST_LABEL="${HOST}"; [[ "${HOST}" == "local" ]] && HOST_LABEL="$(hostname -s 2>/dev/null || echo local-host)"
 while IFS= read -r target_dev; do
   [[ -z "${target_dev}" ]] && continue
@@ -242,6 +272,12 @@ while IFS= read -r target_dev; do
   (( DEV_GB > DEST_FREE_GB )) && SIZE_VERDICT="CRITICAL WARNING: Source (${DEV_GB} GB) > Destination Free (${DEST_FREE_GB} GB)!"
   TIMESTAMP="$(date -u +%Y%m%d-%H%M%SZ)"; TARGET_SUBDIR="${OUT_DIR}"
   [[ "${MODE}" == "fs-archive" ]] && { EXT="tar.zst"; [[ "${COMPRESSOR}" == "gzip" ]] && EXT="tar.gz"; } || { EXT="img.zst"; [[ "${COMPRESSOR}" == "gzip" ]] && EXT="img.gz"; }
+  [[ "${MODE}" == "raw" && "${IMAGE_FORMAT_RESOLVED}" == "qcow2" ]] && EXT="qcow2.img"
+  INSPECT_KV=""
+  if [[ "${MODE}" == "raw" ]]; then
+    INSPECT_KV="$(inspect_device_on_target "${target_dev}" || true)"
+  fi
+  INSPECT_SUMMARY="$(printf '%s\n' "${INSPECT_KV}" | awk -F= '/^(os_guess|boot_mode|partition_table|bitlocker)=/{printf "%s=%s ", $1, $2}')"
   IMG_FILE="${TARGET_SUBDIR}/$(basename "${TARGET_SUBDIR}")-${TIMESTAMP}.${EXT}"; SHA_FILE="${IMG_FILE#local:}.sha256"; META_FILE="${IMG_FILE#local:}.meta.txt"
   echo ""; echo "${MSG_SUMMARY_HDR}"
   echo "  Execution Mode: $( [[ "${EXECUTE}" -eq 1 ]] && printf "\033[1;31mEXECUTE (READ-WRITE OUTPUT)\033[0m" || printf "\033[1;32mDRY-RUN (READ-ONLY)\033[0m" )"
@@ -253,6 +289,17 @@ while IFS= read -r target_dev; do
   echo "  Size Compare:   ${SIZE_VERDICT}"
   echo "  RAID/DOM Guard: PASSED (verified non-RAID, non-internal-DOM)"
   echo "  Imaging Mode:   ${MODE} (compressor=${COMPRESSOR}, os-only=${OS_ONLY})"
+  if [[ "${MODE}" == "raw" ]]; then
+    if [[ "${IMAGE_FORMAT_RESOLVED}" == "qcow2" ]]; then
+      echo "  Image Format:   qcow2 internally compressed (${QCOW2_COMP}) — boots in QNAP Virtualization Station without unpacking"
+      echo "  qemu-img:       ${QEMU_IMG_TARGET}"
+      echo "  Passes:         1) qemu-img convert (USB read)  2) dd|sha256 (USB read)  3) verify=${VERIFY} (no USB read)"
+    else
+      echo "  Image Format:   stream (.img.zst/.img.gz) — convert later: bin/udi-to-qcow2"
+    fi
+    echo "  Inspection:     ${INSPECT_SUMMARY:-unavailable}"
+    echo "  VM how-to:      ${IMG_FILE}.vm.md + .libvirt.xml + .inspect.txt (VM NAS label: ${VM_NAS})"
+  fi
   echo "  Output File:    ${IMG_FILE}"
   echo "  Manifest File:  ${IMG_FILE}.manifest.md"
   if [[ "${HOST}" != "local" && "${TARGET_SUBDIR}" == remote:* ]]; then
@@ -262,7 +309,7 @@ while IFS= read -r target_dev; do
   # After summary: one clear ask to start background NAS write (or local write).
   # Use /dev/tty so prompts work inside Mac screen / weird stdin.
   if [[ "${EXECUTE}" -eq 0 ]]; then
-    CLI_CMD="./bin/usb-disk-imager --host ${HOST} --user ${SSH_USER} --device ${target_dev} --out-dir ${TARGET_SUBDIR} --mode ${MODE} --lang ${LANG_CODE} --execute"
+    CLI_CMD="./bin/usb-disk-imager --host ${HOST} --user ${SSH_USER} --device ${target_dev} --out-dir ${TARGET_SUBDIR} --mode ${MODE} --image-format ${IMAGE_FORMAT} --vm-nas ${VM_NAS} --lang ${LANG_CODE} --execute"
     echo ""
     echo "  CLI (optional): ${CLI_CMD}"
     echo "  Logs: ${LOG_FILE} | ${TRACE_FILE}"
@@ -298,6 +345,7 @@ while IFS= read -r target_dev; do
     stream_filtered_archive "${target_dev}" "${IMG_FILE}" "${SHA_FILE}" "${COMPRESSOR}" "${MAX_FILE_SIZE}" "${EXCLUDE_PATTERN}" || img_rc=$?
   else
     [[ "${IMG_FILE}" != remote:* ]] && mkdir -p "${TARGET_SUBDIR#local:}"
+    write_vm_artifacts "${IMG_FILE}" || log_warn "VM how-to files not written (see log) — imaging continues."
     stream_raw_image "${target_dev}" "${IMG_FILE#local:}" "${SHA_FILE}" "${COMPRESSOR}" "${DEV_BYTES}" || img_rc=$?
   fi
   if [[ "${img_rc}" -ne 0 ]]; then

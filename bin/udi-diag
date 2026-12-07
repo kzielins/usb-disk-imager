@@ -41,20 +41,22 @@ export TERM=vt100
 echo "===== DATE ====="; date -u; date
 echo "===== SCREEN ====="; screen -ls 2>&1 || true
 echo "===== PS (dd/zstd/gzip/pipeline) ====="
-ps w | grep -E '[d]d if=|[z]std|[g]zip|udi-image-pipeline|udi-launch|udi-sdc|SCREEN' || true
+ps w | grep -E '[d]d if=|[z]std|[g]zip|[q]emu-img|udi-image-pipeline|udi-launch|udi-sdc|SCREEN' || true
 echo "===== /tmp udi-* ====="; ls -la /tmp/udi-* 2>&1 || true
 echo "===== DIR ====="; ls -la "${D}" 2>&1 || true
 echo "===== IMAGE SIZE t0 ====="
-ls -lh "${D}"/*.img.zst "${D}"/*.img.gz 2>&1 || echo "(no image yet)"
+ls -lh "${D}"/*.qcow2.img "${D}"/*.img.zst "${D}"/*.img.gz 2>&1 || echo "(no image yet)"
 echo "===== sleep 5s ====="; sleep 5
 echo "===== IMAGE SIZE t1 ====="
-ls -lh "${D}"/*.img.zst "${D}"/*.img.gz 2>&1 || echo "(no image yet)"
+ls -lh "${D}"/*.qcow2.img "${D}"/*.img.zst "${D}"/*.img.gz 2>&1 || echo "(no image yet)"
 echo "===== .udi-job ====="; cat "${D}/.udi-job" 2>&1 || true
 echo "===== *.progress ====="
 for f in "${D}"/*.progress; do
   [ -f "$f" ] || continue
   echo "--- $f ---"; cat "$f"
 done
+echo "===== qemu-img log (qcow2 jobs) ====="
+for f in "${D}"/*.qemu-img.log; do [ -f "$f" ] && { echo "--- $f ---"; tr '\r' '\n' < "$f" | tail -n 3; }; done
 echo "===== udi-run.log (tail 80) ====="
 tail -n 80 "${D}/udi-run.log" 2>&1 || echo "(no udi-run.log)"
 echo "===== hardcopy udi-sdc ====="

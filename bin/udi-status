@@ -14,13 +14,14 @@ usage() {
 Usage:
   cd ~/src/usb-disk-imager && git pull origin main
   ./bin/udi-status --host <nas|local> [--user admin] --dir <job-folder-on-nas>
-  ./bin/udi-status --host <nas|local> [--user admin] --file <path.img.zst|.img.gz|.progress>
+  ./bin/udi-status --host <nas|local> [--user admin] --file <path.qcow2.img|.img.zst|.img.gz|.progress>
   ./bin/udi-status ... --watch [--interval 5]
 
 Shows:
   planned total (device size) | bytes read so far | REAL percent | ETA
   live compressed out size (proof file is growing)
-  process health (dd / gzip / zstd)
+  process health (dd / gzip / zstd / qemu-img)
+  qcow2 jobs (v2.3.0) show stage=qcow2-convert -> sha256 -> qcow2-verify -> done
 
 Percent formula:
   percent = read_bytes / total_bytes * 100
@@ -110,7 +111,7 @@ if [ -z \"\$IMG\" ] || [ ! -f \"\$IMG\" ]; then
   fi
 fi
 if [ -z \"\$IMG\" ] || [ ! -f \"\$IMG\" ]; then
-  IMG=\$(ls -1t \"\$DIR\"/*.img.gz \"\$DIR\"/*.img.zst 2>/dev/null | head -n1)
+  IMG=\$(ls -1t \"\$DIR\"/*.qcow2.img \"\$DIR\"/*.img.gz \"\$DIR\"/*.img.zst 2>/dev/null | head -n1)
 fi
 SZ=0
 MT=
@@ -118,7 +119,7 @@ if [ -n \"\$IMG\" ] && [ -f \"\$IMG\" ]; then
   SZ=\$(wc -c < \"\$IMG\" | tr -d ' ')
   MT=\$(ls -l \"\$IMG\" | awk '{print \$5,\$6,\$7,\$8}')
 fi
-PROC=\$(ps w 2>/dev/null | grep -E '[d]d if=|[z]std |[g]zip ' | grep -v grep | head -n3 | tr '\\n' '|' | sed 's/|\$//')
+PROC=\$(ps w 2>/dev/null | grep -E '[d]d if=|[z]std |[g]zip |[q]emu-img ' | grep -v grep | head -n3 | tr '\\n' '|' | sed 's/|\$//')
 [ -z \"\$PROC\" ] && PROC=NONE
 echo \"image=\${IMG:-}\"
 echo \"size_bytes=\${SZ}\"

@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Author: Krzysztof Zielinski <https://github.com/kzielins>
+# udi-inspect — STRICTLY READ-ONLY inspection of a disk or disk image:
+#   partition table (GPT/MBR), boot mode (UEFI/BIOS), OS guess (Windows/Linux/macOS),
+#   filesystem signatures per partition, BitLocker / LUKS detection.
+# Never mounts, never writes to the source. Reads only a few KiB per partition
+# (dd with skip on devices/raw files; decompress-and-skip for .gz/.zst; qemu-img dd for qcow2).
+# Output: key=value lines (stable, machine-readable) — consumed by usb-disk-imager / udi-vm-def.
+#
+# Runs on the NAS (QTS bash/BusyBox) or any Linux/macOS with bash. No python, no jq.
+# Copy to NAS together with lib/qemu-img.sh when inspecting qcow2 images:
+#   scp bin/udi-inspect lib/qemu-img.sh admin@<nas>:/tmp/udi/
+set -euo pipefail
+VERSION="2.3.0"
+SRC=""; PROBE_MAX=$((4 * 1024 * 1024 * 1024)); TMPD="${TMPDIR:-/tmp}"
+usage() {
+  cat << 'USAGE'
+Usage: udi-inspect --source <path> [--probe-max-bytes N] [--tmp-dir DIR]
+  <path> = /dev/sdX (block device) | *.img (raw or qcow2) | *.qcow2 | *.img.gz | *.img.zst
+  READ-ONLY. Prints key=value lines:
+    source_kind, virtual_size_bytes, sector_size, partition_table, boot_mode,
+    os_guess, bitlocker, part.N=..., recommend_firmware, recommend_disk_bus
+  --probe-max-bytes  for .gz/.zst only: do not decompress beyond this offset
+                     (default 4 GiB; partitions further away get fs=skipped)
+USAGE
+}
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -s|--source) SRC="$2"; shift 2 ;;
+    --probe-max-bytes) PROBE_MAX="$2"; shift 2 ;;
+    --tmp-dir) TMPD="$2"; shift 2 ;;
+    -v|--version) echo "udi-inspect ${VERSION}"; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
+  esac
+done
+[[ -n "${SRC}" ]] || { usage; exit 1; }
+[[ -e "${SRC}" ]] || { echo "ERROR: source not found: ${SRC}" >&2; exit 1; }
+[[ -r "${SRC}" ]] || { echo "ERROR: source not readable (use admin/root for /dev/sdX): ${SRC}" >&2; exit 1; }
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+for f in "${HERE}/../lib/qemu-img.sh" "${HERE}/qemu-img.sh"; do
+  # shellcheck disable=SC1090
+  if [[ -f "${f}" ]]; then source "${f}"; break; fi
+done
+
+# ---------- byte access (read-only) ----------
+HEXTOOL=""
+if printf 'A' | od -An -tx1 -v >/dev/null 2>&1; then HEXTOOL="od"
+elif printf 'A' | hexdump -v -e '1/1 "%02x "' >/dev/null 2>&1; then HEXTOOL="hexdump"
+else echo "ERROR: need od or hexdump" >&2; exit 1; fi
+to_hex() { if [[ "${HEXTOOL}" == "od" ]]; then od -An -tx1 -v; else hexdump -v -e '1/1 "%02x "'; fi; }
+
+file_size() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || ls -ln "$1" | awk '{print $5}'; }
+magic4() { dd if="$1" bs=4 count=1 2>/dev/null | to_hex | tr -d ' \n'; }
+
+KIND=""
+if [[ -b "${SRC}" ]]; then KIND="block"
+else
+  case "$(magic4 "${SRC}")" in
+    514649fb) KIND="qcow2" ;;
+    1f8b*) KIND="gzip" ;;
+    28b52ffd) KIND="zstd" ;;
+    *) KIND="raw" ;;
+  esac
+fi
+if [[ "${KIND}" == "qcow2" ]] && ! declare -F udi_find_qemu_img >/dev/null; then
+  echo "ERROR: qcow2 source needs lib/qemu-img.sh next to this script (or in ../lib)." >&2; exit 1
+fi
+if [[ "${KIND}" == "qcow2" ]]; then udi_find_qemu_img || { echo "ERROR: qemu-img not found (see docs/WNIOSKI-QCOW2-QNAP.md)" >&2; exit 1; }; fi
+
+VSIZE=""
+case "${KIND}" in
+  block)
+    b="$(basename "${SRC}")"
+    if [[ -r "/sys/block/${b}/size" ]]; then VSIZE=$(( $(cat "/sys/block/${b}/size") * 512 )); else VSIZE="$(blockdev --getsize64 "${SRC}" 2>/dev/null || echo "")"; fi ;;
+  raw) VSIZE="$(file_size "${SRC}")" ;;
+  qcow2) VSIZE="$(qimg_virtual_size -f qcow2 "${SRC}")" ;;
+  gzip|zstd)
+    # size of the original device is recorded by usb-disk-imager in <image>.progress
+    if [[ -f "${SRC}.progress" ]]; then VSIZE="$(awk -F= '/^total_bytes=/{print $2; exit}' "${SRC}.progress")"; fi ;;
+esac
+
+# read_raw OFF LEN -> bytes on stdout (OFF must be a multiple of 512)
+read_raw() {
+  local off="$1" len="$2" t got
+  case "${KIND}" in
+    block|raw) dd if="${SRC}" bs=512 skip=$((off / 512)) count=$(((len + 511) / 512)) 2>/dev/null | head -c "${len}" ;;
+    gzip|zstd)
+      if (( off + len > PROBE_MAX )); then return 3; fi
+      { if [[ "${KIND}" == "gzip" ]]; then gzip -dc "${SRC}" 2>/dev/null; else zstd -dc "${SRC}" 2>/dev/null; fi; } \
+        | tail -c +"$((off + 1))" 2>/dev/null | head -c "${len}" 2>/dev/null || true ;;
+    qcow2)
+      t="${TMPD}/.udi-inspect.$$.bin"
+      [[ -e "${t}" ]] && { echo "ERROR: temp exists: ${t}" >&2; return 1; }
+      qimg dd -f qcow2 -O raw bs=512 skip=$((off / 512)) count=$(((off + len + 511) / 512)) if="${SRC}" of="${t}" >/dev/null 2>&1 || true
+      got="$(wc -c < "${t}" 2>/dev/null | tr -d ' ' || echo 0)"
+      if [[ "${got:-0}" -lt "${len}" ]]; then
+        rm -f "${t}"
+        qimg dd -f qcow2 -O raw bs=512 skip=$((off / 512)) count=$(((len + 511) / 512)) if="${SRC}" of="${t}" >/dev/null 2>&1 || true
+      fi
+      head -c "${len}" "${t}" 2>/dev/null || true
+      rm -f "${t}" ;;
+  esac
+}
+# H = array of hex bytes of the last loaded region
+H=()
+load() { local hx; hx="$(read_raw "$1" "$2" | to_hex | tr '\n' ' ')" || true; H=(); read -r -a H <<< "${hx}" || true; }
+le() { # le START LEN -> unsigned little-endian integer from H
+  local s="$1" n="$2" v=0 k
+  for (( k = n - 1; k >= 0; k-- )); do v=$(( v * 256 + 16#${H[$((s + k))]:-0} )); done
+  echo "${v}"
+}
+asc() { # asc START LEN -> printable ascii from H
+  local s="$1" n="$2" out="" k c
+  for (( k = 0; k < n; k++ )); do
+    c="${H[$((s + k))]:-00}"
+    if (( 16#${c} >= 32 && 16#${c} < 127 )); then out="${out}$(printf "\\$(printf '%03o' "$((16#${c}))")")"; else out="${out}."; fi
+  done
+  printf '%s' "${out}"
+}
+guid() { # guid START -> canonical upper-case GUID from 16 bytes in H (mixed endian)
+  local s="$1" h=("${H[@]:$1:16}")
+  printf '%s%s%s%s-%s%s-%s%s-%s%s-%s%s%s%s%s%s' "${h[3]}" "${h[2]}" "${h[1]}" "${h[0]}" "${h[5]}" "${h[4]}" "${h[7]}" "${h[6]}" \
+    "${h[8]}" "${h[9]}" "${h[10]}" "${h[11]}" "${h[12]}" "${h[13]}" "${h[14]}" "${h[15]}" | tr 'a-f' 'A-F'
+}
+gpt_type_name() {
+  case "$1" in
+    C12A7328-F81F-11D2-BA4B-00A0C93EC93B) echo "EFI-System" ;;
+    E3C9E316-0B5C-4DB8-817D-F92DF00215AE) echo "Microsoft-Reserved" ;;
+    EBD0A0A2-B9E5-4433-87C0-68B6B72699C7) echo "Microsoft-Basic-Data" ;;
+    DE94BBA4-06D1-4D40-A16A-BFD50179D6AC) echo "Windows-Recovery" ;;
+    5808C8AA-7E8F-42E0-85D2-E1E90434CFB3) echo "Windows-LDM-Metadata" ;;
+    0FC63DAF-8483-4772-8E79-3D69D8477DE4) echo "Linux-Filesystem" ;;
+    4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709) echo "Linux-Root-x86-64" ;;
+    0657FD6D-A4AB-43C4-84E5-0933C84B4F4F) echo "Linux-Swap" ;;
+    E6D6D379-F507-44C2-A23C-238F2A3DF928) echo "Linux-LVM" ;;
+    A19D880F-05FC-4D3B-A006-743F0F84911E) echo "Linux-RAID" ;;
+    BC13C2FF-59E6-4262-A352-B275FD6F7172) echo "Linux-Boot-XBOOTLDR" ;;
+    21686148-6449-6E6F-744E-656564454649) echo "BIOS-Boot" ;;
+    48465300-0000-11AA-AA11-00306543ECAC) echo "Apple-HFS+" ;;
+    7C3457EF-0000-11AA-AA11-00306543ECAC) echo "Apple-APFS" ;;
+    *) echo "other:$1" ;;
+  esac
+}
+mbr_type_name() {
+  case "$1" in
+    07) echo "NTFS/exFAT/HPFS" ;; 0b|0c) echo "FAT32" ;; 06|0e|04) echo "FAT16" ;; 27) echo "Windows-Recovery" ;;
+    83) echo "Linux" ;; 82) echo "Linux-Swap" ;; 8e) echo "Linux-LVM" ;; fd) echo "Linux-RAID" ;;
+    ee) echo "GPT-Protective" ;; ef) echo "EFI-System" ;; 05|0f|85) echo "Extended" ;; af) echo "Apple-HFS" ;;
+    *) echo "other:0x$1" ;;
+  esac
+}
+fs_sig() { # fs_sig BYTE_OFFSET -> filesystem signature name (reads 4 KiB, +512 B for btrfs)
+  local off="$1" t
+  load "${off}" 4096 || true
+  [[ ${#H[@]} -ge 512 ]] || { if [[ "${KIND}" == gzip || "${KIND}" == zstd ]] && (( off + 4096 > PROBE_MAX )); then echo "skipped(>probe-max)"; else echo "unreadable"; fi; return 0; }
+  case "$(asc 3 8)" in
+    "NTFS    ") echo "ntfs"; return 0 ;;
+    "-FVE-FS-") echo "bitlocker"; return 0 ;;
+    "EXFAT   ") echo "exfat"; return 0 ;;
+  esac
+  [[ "$(asc 3 4)" == "ReFS" ]] && { echo "refs"; return 0; }
+  [[ "$(asc 82 8)" == "FAT32   " ]] && { echo "vfat"; return 0; }
+  case "$(asc 54 8)" in "FAT16   "|"FAT12   ") echo "vfat"; return 0 ;; esac
+  [[ "$(asc 0 4)" == "XFSB" ]] && { echo "xfs"; return 0; }
+  [[ "$(asc 0 4)" == "LUKS" && "${H[4]:-}" == "ba" && "${H[5]:-}" == "be" ]] && { echo "luks"; return 0; }
+  [[ "$(asc 512 8)" == "LABELONE" ]] && { echo "lvm2"; return 0; }
+  [[ "$(asc 32 4)" == "NXSB" ]] && { echo "apfs"; return 0; }
+  case "$(asc 1024 2)" in "H+"|"HX") echo "hfsplus"; return 0 ;; esac
+  if [[ "${H[1080]:-}" == "53" && "${H[1081]:-}" == "ef" ]]; then
+    if (( $(le 1120 4) & 0x40 )); then echo "ext4"; else echo "ext2/3"; fi; return 0
+  fi
+  [[ "$(asc 4086 10)" == "SWAPSPACE2" ]] && { echo "swap"; return 0; }
+  load $((off + 65536)) 512 || true
+  [[ "$(asc 64 8)" == "_BHRfS_M" ]] && { echo "btrfs"; return 0; }
+  echo "unknown"
+}
+
+# ---------- partition table ----------
+SS=512
+if [[ "${KIND}" == "block" ]]; then
+  b="$(basename "${SRC}")"; SS="$(cat "/sys/block/${b}/queue/logical_block_size" 2>/dev/null || echo 512)"
+fi
+PT="none"; BOOT="unknown"; PARTS=(); HAS_ESP=0; HAS_BIOSBOOT=0; HAS_MSR=0; HAS_WINRE=0; MBR_ACTIVE=0; MBR_EF=0
+load 0 512
+if [[ ${#H[@]} -lt 512 ]]; then PT="unreadable"
+elif [[ "${H[510]}" != "55" || "${H[511]}" != "aa" ]]; then PT="none"
+else
+  PT="MBR"
+  MBRH=("${H[@]}")
+  for ss_try in "${SS}" 512 4096; do
+    load "${ss_try}" 512
+    if [[ "$(asc 0 8)" == "EFI PART" ]]; then PT="GPT"; SS="${ss_try}"; break; fi
+  done
+fi
+if [[ "${PT}" == "GPT" ]]; then
+  ENT_LBA="$(le 72 8)"; ENT_N="$(le 80 4)"; ENT_SZ="$(le 84 4)"
+  (( ENT_N > 128 )) && ENT_N=128
+  load $((ENT_LBA * SS)) $((ENT_N * ENT_SZ))
+  GH=("${H[@]}")
+  for (( e = 0; e < ENT_N; e++ )); do
+    H=("${GH[@]}")
+    base=$(( e * ENT_SZ ))
+    tg="$(guid "${base}")"
+    [[ "${tg}" == "00000000-0000-0000-0000-000000000000" ]] && continue
+    first="$(le $((base + 32)) 8)"; last="$(le $((base + 40)) 8)"
+    tn="$(gpt_type_name "${tg}")"
+    case "${tn}" in EFI-System) HAS_ESP=1 ;; BIOS-Boot) HAS_BIOSBOOT=1 ;; Microsoft-Reserved) HAS_MSR=1 ;; Windows-Recovery) HAS_WINRE=1 ;; esac
+    PARTS+=("$((e + 1))|${first}|$(( (last - first + 1) * SS ))|${tn}")
+  done
+  if (( HAS_ESP )); then BOOT="UEFI"; elif (( HAS_BIOSBOOT )); then BOOT="BIOS"; else BOOT="UEFI"; fi
+elif [[ "${PT}" == "MBR" ]]; then
+  H=("${MBRH[@]}")
+  for (( e = 0; e < 4; e++ )); do
+    base=$(( 446 + e * 16 ))
+    ty="${H[$((base + 4))]}"; [[ "${ty}" == "00" ]] && continue
+    [[ "${H[${base}]}" == "80" ]] && MBR_ACTIVE=1
+    [[ "${ty}" == "ef" ]] && MBR_EF=1
+    first="$(le $((base + 8)) 4)"; cnt="$(le $((base + 12)) 4)"
+    PARTS+=("$((e + 1))|${first}|$(( cnt * SS ))|$(mbr_type_name "${ty}")")
+  done
+  if (( MBR_EF )); then BOOT="UEFI"; elif (( MBR_ACTIVE )); then BOOT="BIOS"; else BOOT="unknown"; fi
+fi
+
+# ---------- filesystems + OS guess ----------
+WIN=0; LNX=0; MAC=0; BL="no"; OUT_PARTS=()
+for p in "${PARTS[@]+"${PARTS[@]}"}"; do
+  IFS='|' read -r idx first bytes tn <<< "${p}"
+  fs="n/a"
+  case "${tn}" in Extended|GPT-Protective) ;; *) fs="$(fs_sig $(( first * SS )))" ;; esac
+  case "${fs}" in ntfs|refs) WIN=1 ;; bitlocker) WIN=1; BL="yes" ;; ext4|ext2/3|xfs|btrfs|lvm2|luks) LNX=1 ;; apfs|hfsplus) MAC=1 ;; esac
+  case "${tn}" in Linux-*) LNX=1 ;; Apple-*) MAC=1 ;; esac
+  OUT_PARTS+=("part.${idx}=start_lba=${first} size_bytes=${bytes} type=${tn} fs=${fs}")
+done
+(( HAS_MSR || HAS_WINRE )) && WIN=1
+OS="unknown"
+if (( WIN && LNX )); then OS="Windows+Linux"; elif (( WIN )); then OS="Windows"; elif (( LNX )); then OS="Linux"; elif (( MAC )); then OS="macOS"; fi
+FW="${BOOT}"; [[ "${FW}" == "unknown" ]] && FW="BIOS"
+
+echo "inspect_tool=udi-inspect ${VERSION}"
+echo "inspected_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "source=${SRC}"
+echo "source_kind=${KIND}"
+echo "virtual_size_bytes=${VSIZE:-unknown}"
+echo "sector_size=${SS}"
+echo "partition_table=${PT}"
+echo "boot_mode=${BOOT}"
+echo "os_guess=${OS}"
+echo "bitlocker=${BL}"
+echo "partition_count=${#OUT_PARTS[@]}"
+for l in "${OUT_PARTS[@]+"${OUT_PARTS[@]}"}"; do echo "${l}"; done
+echo "recommend_firmware=${FW}"
+echo "recommend_disk_bus=sata"
+echo "recommend_network=disconnected-first"
