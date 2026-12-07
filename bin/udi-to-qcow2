@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Author: Krzysztof Zielinski <https://github.com/kzielins>
+# udi-to-qcow2 — convert an EXISTING usb-disk-imager image (.img.gz / .img.zst / raw .img)
+# into an internally compressed qcow2 (<name>.qcow2.img) that QNAP Virtualization Station
+# (KVM/QEMU) can boot / attach WITHOUT unpacking.
+#
+# Why a temp file: qemu-img cannot read a pipe (stdin) — it needs a seekable source.
+# .gz/.zst are therefore decompressed ONCE into a sparse temp raw file (needs up to the
+# full disk size of free space; zero areas stay holes when 'dd conv=sparse' works).
+# Alternatives without temp space (nbdkit gzip/xz filter, qemu-nbd) are not available on QTS.
+#
+# Safety: DRY-RUN by default. --execute + [y/N]. Input is only READ. Never overwrites:
+# refuses if output / temp / log exist. Output is written as <out>.part and renamed at the end,
+# then made read-only (chmod a-w) — boot VMs from an overlay or a copy, see docs/WNIOSKI-QCOW2-QNAP.md.
+# Verification: SHA-256 of decompressed raw == <input>.sha256 (raw device hash from imaging),
+# and SHA-256 of the qcow2 guest-visible content == same hash (chunked qemu-img dd, small temp).
+set -euo pipefail
+VERSION="2.3.0"
+IN=""; OUT=""; TMP_DIR=""; COMP="zlib"; VERIFY="content"; CHUNK_MIB=256; SIZE_BYTES=""; EXECUTE=0; YES=0; KEEP_TMP=0
+usage() {
+  cat << 'USAGE'
+Usage: udi-to-qcow2 --in <image.img.gz|image.img.zst|image.img> [options]
+  --out <file.qcow2.img>     Output (default: <input stem>.qcow2.img next to input)
+  --tmp-dir <dir>            Where the temporary raw file goes (default: output dir).
+                             NEVER /tmp on QNAP (RAM disk). Needs up to full disk size.
+  --compression <zlib|zstd>  qcow2 cluster compression (default zlib = works everywhere;
+                             zstd only if this qemu-img supports it, else falls back to zlib)
+  --verify <content|none>    Re-hash qcow2 content and compare with source hash (default content)
+  --chunk-mib <N>            Chunk size for content verification temp files (default 256)
+  --size-bytes <N>           Raw disk size if it cannot be read from <input>.progress
+  --keep-tmp                 Keep the temporary raw file (default: remove it — it is ours)
+  --execute                  Actually write (default: dry-run, nothing written)
+  --yes                      Skip the [y/N] question (for screen/nohup runs)
+  -v, --version | -h, --help
+Run on the NAS (where the image lives), ideally inside screen:
+  export TERM=vt100; screen -S udi-conv bash /tmp/udi/udi-to-qcow2 --in <img.gz> --execute
+USAGE
+}
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -i|--in) IN="$2"; shift 2 ;; -o|--out) OUT="$2"; shift 2 ;; --tmp-dir) TMP_DIR="$2"; shift 2 ;;
+    --compression) COMP="$2"; shift 2 ;; --verify) VERIFY="$2"; shift 2 ;; --chunk-mib) CHUNK_MIB="$2"; shift 2 ;;
+    --size-bytes) SIZE_BYTES="$2"; shift 2 ;; --keep-tmp) KEEP_TMP=1; shift ;;
+    --execute) EXECUTE=1; shift ;; --dry-run) EXECUTE=0; shift ;; --yes) YES=1; shift ;;
+    -v|--version) echo "udi-to-qcow2 ${VERSION}"; exit 0 ;; -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
+  esac
+done
+ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+LOG=""
+log() { local l; l="[$(ts)] [udi-to-qcow2] $*"; echo "${l}"; if [[ -n "${LOG}" ]]; then echo "${l}" >> "${LOG}" 2>/dev/null || true; fi; }
+die() { log "ERROR: $*"; exit 1; }
+[[ -n "${IN}" ]] || { usage; exit 1; }
+[[ -f "${IN}" && -r "${IN}" ]] || die "input not readable: ${IN}"
+case "${COMP}" in zlib|zstd) ;; *) die "--compression must be zlib or zstd" ;; esac
+case "${VERIFY}" in content|none) ;; *) die "--verify must be content or none" ;; esac
+[[ "${CHUNK_MIB}" =~ ^[0-9]+$ && "${CHUNK_MIB}" -ge 1 ]] || die "--chunk-mib must be a positive integer"
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+for f in "${HERE}/../lib/qemu-img.sh" "${HERE}/qemu-img.sh"; do
+  # shellcheck disable=SC1090
+  if [[ -f "${f}" ]]; then source "${f}"; break; fi
+done
+declare -F udi_find_qemu_img >/dev/null || die "lib/qemu-img.sh missing (copy it next to this script: scp bin/udi-to-qcow2 lib/qemu-img.sh <nas>:/tmp/udi/)"
+udi_find_qemu_img || die "qemu-img not found. On QNAP install/enable Virtualization Station (/QVS/usr/bin/qemu-img) or use a container with qemu-utils (docs/WNIOSKI-QCOW2-QNAP.md)."
+
+magic() { dd if="$1" bs=4 count=1 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n' || true; }
+# Kind from extension first (works even without od on BusyBox), magic bytes as a cross-check.
+KIND="raw"
+case "${IN}" in *.gz) KIND="gzip" ;; *.zst) KIND="zstd" ;; esac
+MAGIC="$(magic "${IN}")"
+case "${MAGIC}" in
+  514649fb) die "input is already qcow2: ${IN}" ;;
+  1f8b*) [[ "${KIND}" == "gzip" ]] || die "content is gzip but name is not *.gz: ${IN}" ;;
+  28b52ffd) [[ "${KIND}" == "zstd" ]] || die "content is zstd but name is not *.zst: ${IN}" ;;
+  "") echo "WARN: od unavailable — trusting file extension (${KIND})" >&2 ;;
+  *) [[ "${KIND}" == "raw" ]] || die "name says ${KIND} but magic bytes are ${MAGIC}: ${IN}" ;;
+esac
+[[ "${KIND}" != "zstd" ]] || command -v zstd >/dev/null 2>&1 || die "zstd not installed but input is .zst"
+
+STEM="${IN%.img.gz}"; STEM="${STEM%.img.zst}"; STEM="${STEM%.gz}"; STEM="${STEM%.zst}"; STEM="${STEM%.img}"
+[[ -n "${OUT}" ]] || OUT="${STEM}.qcow2.img"
+OUT_DIR="$(cd "$(dirname "${OUT}")" 2>/dev/null && pwd)" || die "output dir does not exist: $(dirname "${OUT}")"
+OUT="${OUT_DIR}/$(basename "${OUT}")"
+[[ -n "${TMP_DIR}" ]] || TMP_DIR="${OUT_DIR}"
+[[ -d "${TMP_DIR}" ]] || die "tmp dir does not exist: ${TMP_DIR}"
+TMP_RAW="${TMP_DIR%/}/$(basename "${STEM}").udi-tmp.raw"
+PART="${OUT}.part"; LOG_PATH="${OUT}.convert-$(date -u +%Y%m%d-%H%M%SZ).log"; CSUM="${OUT}.content-sha256.txt"; REPORT="${OUT}.convert.md"
+for p in "${OUT}" "${PART}" "${LOG_PATH}" "${CSUM}" "${REPORT}"; do [[ ! -e "${p}" ]] || die "refusing to overwrite existing file: ${p}"; done
+[[ "${KIND}" == "raw" || ! -e "${TMP_RAW}" ]] || die "refusing to overwrite existing temp file: ${TMP_RAW}"
+
+EXPECTED=""
+if [[ -f "${IN}.sha256" ]]; then EXPECTED="$(awk '{print $1; exit}' "${IN}.sha256")"; fi
+VSIZE="${SIZE_BYTES}"
+if [[ -z "${VSIZE}" ]]; then
+  if [[ "${KIND}" == "raw" ]]; then VSIZE="$(qimg_virtual_size -f raw "${IN}")"
+  elif [[ -f "${IN}.progress" ]]; then VSIZE="$(awk -F= '/^total_bytes=/{print $2; exit}' "${IN}.progress")"; fi
+fi
+IN_BYTES="$(wc -c < "${IN}" | tr -d ' ')"
+free_kb() { df -Pk "$1" 2>/dev/null | awk 'END{print $(NF-2)}'; }
+FREE_TMP_GB=$(( $(free_kb "${TMP_DIR}") / 1024 / 1024 )); FREE_OUT_GB=$(( $(free_kb "${OUT_DIR}") / 1024 / 1024 ))
+NEED_TMP_GB=0; [[ "${KIND}" != "raw" && -n "${VSIZE}" ]] && NEED_TMP_GB=$(( (VSIZE + 1073741823) / 1073741824 ))
+NEED_OUT_GB=$(( (IN_BYTES * 12 / 10 + 1073741823) / 1073741824 ))
+
+COMP_EFFECTIVE="${COMP}"; COMP_OPT=""
+if qimg_supports_compression_type "${COMP}"; then COMP_OPT="-o compression_type=${COMP}"
+elif [[ "${COMP}" == "zstd" ]] && qimg_supports_compression_type zlib; then COMP_EFFECTIVE="zlib"; COMP_OPT="-o compression_type=zlib"
+else COMP_EFFECTIVE="zlib(default, old qemu-img without compression_type)"; fi
+SPARSE="conv=sparse"; dd if=/dev/zero of=/dev/null bs=512 count=1 conv=sparse 2>/dev/null || SPARSE=""
+
+echo "================================================================================"
+echo "  udi-to-qcow2 v${VERSION} | $( [[ ${EXECUTE} -eq 1 ]] && echo 'EXECUTE (writes new files)' || echo 'DRY-RUN (read-only, nothing written)')"
+echo "  Input:        ${IN} (${KIND}, $(( IN_BYTES / 1048576 )) MiB)"
+echo "  Input SHA256: ${EXPECTED:-<no ${IN}.sha256 — source hash cannot be checked>}"
+echo "  Raw size:     ${VSIZE:-unknown} bytes"
+echo "  qemu-img:     ${QEMU_IMG_BIN} (${QEMU_IMG_VERSION})${QEMU_IMG_LD:+ LD_LIBRARY_PATH=${QEMU_IMG_LD}}"
+echo "  Output:       ${OUT}  (qcow2, compression=${COMP_EFFECTIVE}, written as .part then renamed, then chmod a-w)"
+[[ "${KIND}" != "raw" ]] && echo "  Temp raw:     ${TMP_RAW} (needs up to ${NEED_TMP_GB} GiB; free ${FREE_TMP_GB} GiB; sparse=${SPARSE:-no})"
+echo "  Out space:    estimate <= ${NEED_OUT_GB} GiB; free ${FREE_OUT_GB} GiB"
+echo "  Verify:       ${VERIFY} (chunk ${CHUNK_MIB} MiB temp files in ${TMP_DIR})"
+echo "  Steps:"
+[[ "${KIND}" != "raw" ]] && echo "    1) ${KIND} -dc '${IN}' | dd of='${TMP_RAW}' bs=4M ${SPARSE}   + sha256 check"
+echo "    2) qemu-img convert -p -f raw -O qcow2 -c ${COMP_OPT} <raw> '${PART}'  → mv → '${OUT}'"
+[[ "${VERIFY}" == "content" ]] && echo "    3) sha256(qcow2 guest content) == source sha256"
+echo "================================================================================"
+if [[ "${KIND}" != "raw" && -z "${VSIZE}" && "${YES}" -eq 0 ]]; then
+  echo "WARN: raw size unknown — pass --size-bytes N (or --yes to skip the free-space check)." >&2
+  [[ "${EXECUTE}" -eq 1 ]] && exit 1
+fi
+if (( NEED_TMP_GB + NEED_OUT_GB > FREE_TMP_GB )) && [[ "${TMP_DIR}" -ef "${OUT_DIR}" ]] && [[ "${YES}" -eq 0 ]]; then
+  echo "WARN: probably not enough free space (need ~$(( NEED_TMP_GB + NEED_OUT_GB )) GiB, free ${FREE_TMP_GB} GiB). Use --tmp-dir on another volume or --yes." >&2
+  [[ "${EXECUTE}" -eq 1 ]] && exit 1
+fi
+if [[ "${EXECUTE}" -eq 0 ]]; then echo "[DRY-RUN] Plan OK. Nothing written. Add --execute to run."; exit 0; fi
+if [[ "${YES}" -eq 0 ]]; then
+  [[ -r /dev/tty ]] || die "no /dev/tty for confirmation — use --yes"
+  printf "Write %s now? [y/N]: " "${OUT}" > /dev/tty; read -r ans < /dev/tty
+  case "${ans}" in y|Y|t|T|yes|tak|TAK) ;; *) echo "Aborted. Nothing written."; exit 0 ;; esac
+fi
+
+LOG="${LOG_PATH}"; : > "${LOG}"
+CREATED_TMP=0
+cleanup() {
+  if [[ "${CREATED_TMP}" -eq 1 && "${KEEP_TMP}" -eq 0 && -f "${TMP_RAW}" ]]; then log "removing our temp raw ${TMP_RAW}"; rm -f "${TMP_RAW}"; fi
+}
+trap cleanup EXIT
+SRC_RAW="${IN}"
+if [[ "${KIND}" != "raw" ]]; then
+  log "step 1: decompress ${IN} -> ${TMP_RAW}"
+  CREATED_TMP=1
+  if [[ "${KIND}" == "gzip" ]]; then gzip -dc "${IN}"; else zstd -dc "${IN}"; fi | dd of="${TMP_RAW}" bs=4M ${SPARSE} 2>>"${LOG}"
+  SRC_RAW="${TMP_RAW}"
+fi
+log "step 1b: sha256 of raw source"
+GOT="$(sha256sum "${SRC_RAW}" | awk '{print $1}')"
+log "raw sha256=${GOT}"
+if [[ -n "${EXPECTED}" ]]; then
+  [[ "${GOT}" == "${EXPECTED}" ]] || die "raw sha256 mismatch: got ${GOT}, expected ${EXPECTED} (input damaged?) — no qcow2 written"
+  log "raw sha256 matches ${IN}.sha256"
+fi
+log "step 2: qemu-img convert (compressed qcow2) -> ${PART}"
+# shellcheck disable=SC2086
+qimg convert -p -f raw -O qcow2 -c ${COMP_OPT} "${SRC_RAW}" "${PART}"
+[[ ! -e "${OUT}" ]] || die "output appeared meanwhile, refusing to overwrite: ${OUT} (kept ${PART})"
+mv "${PART}" "${OUT}"
+log "qcow2 written: ${OUT} ($(( $(wc -c < "${OUT}" | tr -d ' ') / 1048576 )) MiB)"
+qimg check -f qcow2 "${OUT}" >> "${LOG}" 2>&1 || die "qemu-img check failed for ${OUT}"
+CSHA="skipped"
+if [[ "${VERIFY}" == "content" ]]; then
+  log "step 3: sha256 of qcow2 guest-visible content (chunks of ${CHUNK_MIB} MiB in ${TMP_DIR})"
+  CSHA="$(qimg_stream_content "${OUT}" qcow2 "${TMP_DIR}" $(( CHUNK_MIB * 1048576 )) | sha256sum | awk '{print $1}')"
+  [[ "${CSHA}" == "${GOT}" ]] || die "qcow2 content sha256 ${CSHA} != raw ${GOT} — do NOT use ${OUT}"
+  log "qcow2 content sha256 matches raw source"
+fi
+printf '%s  %s\n# sha256 of the GUEST-VISIBLE raw content (== source disk), not of the qcow2 file bytes\n' "${GOT}" "$(basename "${OUT}")" > "${CSUM}"
+chmod a-w "${OUT}" || true
+{
+  echo "# udi-to-qcow2 report"
+  echo ""
+  echo "- Created (UTC): \`$(ts)\`"
+  echo "- Tool: \`udi-to-qcow2 ${VERSION}\`, qemu-img: \`${QEMU_IMG_VERSION}\`"
+  echo "- Input: \`${IN}\` (${KIND}, ${IN_BYTES} bytes)"
+  echo "- Output: \`${OUT}\` (qcow2, compression ${COMP_EFFECTIVE}, read-only master)"
+  echo "- Output size: $(wc -c < "${OUT}" | tr -d ' ') bytes"
+  echo "- Raw SHA-256 (source disk): \`${GOT}\` (expected: \`${EXPECTED:-n/a}\`)"
+  echo "- qcow2 content SHA-256: \`${CSHA}\`"
+  echo ""
+  echo "Next: bin/udi-vm-def --image '${OUT}' (VM how-to + libvirt XML), docs/WNIOSKI-QCOW2-QNAP.md"
+} > "${REPORT}"
+log "DONE. Report: ${REPORT}"

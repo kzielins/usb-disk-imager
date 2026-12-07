@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Author: Krzysztof Zielinski <https://github.com/kzielins>
+# udi-vm-def — generate a Virtualization Station how-to (<image>.vm.md) and a reference
+# libvirt XML (<image>.libvirt.xml) for a disk image. You only choose the NAS (--nas).
+# Inspection comes from --inspect <kv file> or is done read-only on --image (bin/udi-inspect).
+# DRY-RUN by default (prints to stdout). --execute writes next to the image, never overwrites.
+set -euo pipefail
+VERSION="2.3.0"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/vmdef.sh
+source "${HERE}/../lib/vmdef.sh"
+IMG=""; KVF=""; NAME=""; NAS="NAS"; MEM=4096; VCPU=2; OUT_DIR=""; EXECUTE=0; YES=0
+usage() {
+  cat << 'USAGE'
+Usage: udi-vm-def --image <path/on/nas/x.qcow2.img> [--inspect <x.inspect.txt>] [--nas NAS2]
+                  [--name vm-name] [--memory-mib 4096] [--vcpus 2] [--out-dir DIR] [--execute] [--yes]
+  Without --inspect the image is inspected read-only with bin/udi-inspect (needs local access).
+  Output (with --execute): <image>.vm.md and <image>.libvirt.xml (refuses to overwrite).
+USAGE
+}
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --image) IMG="$2"; shift 2 ;; --inspect) KVF="$2"; shift 2 ;; --nas) NAS="$2"; shift 2 ;;
+    --name) NAME="$2"; shift 2 ;; --memory-mib) MEM="$2"; shift 2 ;; --vcpus) VCPU="$2"; shift 2 ;;
+    --out-dir) OUT_DIR="$2"; shift 2 ;; --execute) EXECUTE=1; shift ;; --dry-run) EXECUTE=0; shift ;; --yes) YES=1; shift ;;
+    -v|--version) echo "udi-vm-def ${VERSION}"; exit 0 ;; -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
+  esac
+done
+[[ -n "${IMG}" ]] || { usage; exit 1; }
+[[ "${MEM}" =~ ^[0-9]+$ && "${VCPU}" =~ ^[0-9]+$ ]] || { echo "ERROR: --memory-mib/--vcpus must be numbers" >&2; exit 1; }
+if [[ -n "${KVF}" ]]; then KV="$(cat "${KVF}")"; else KV="$("${HERE}/udi-inspect" --source "${IMG}")"; fi
+[[ -n "${NAME}" ]] || NAME="$(basename "${IMG}")"; NAME="${NAME%.img}"; NAME="${NAME%.qcow2}"
+NAME="$(vmdef_safe_name "${NAME}")"; NAS="$(vmdef_safe_name "${NAS}")"
+[[ -n "${OUT_DIR}" ]] || OUT_DIR="$(dirname "${IMG}")"
+MD_OUT="${OUT_DIR%/}/$(basename "${IMG}").vm.md"; XML_OUT="${OUT_DIR%/}/$(basename "${IMG}").libvirt.xml"
+MD="$(vmdef_howto_md "${KV}" "${IMG}" "${NAME}" "${NAS}" "${MEM}" "${VCPU}")"
+XML="$(vmdef_libvirt_xml "${KV}" "$(dirname "${IMG}")/${NAME}-overlay.img" "${NAME}" "${MEM}" "${VCPU}")"
+if [[ "${EXECUTE}" -eq 0 ]]; then
+  echo "[DRY-RUN] would write: ${MD_OUT} and ${XML_OUT}"; echo "----- ${MD_OUT} -----"; echo "${MD}"; echo "----- ${XML_OUT} -----"; echo "${XML}"; exit 0
+fi
+for f in "${MD_OUT}" "${XML_OUT}"; do [[ ! -e "${f}" ]] || { echo "ERROR: refusing to overwrite ${f}" >&2; exit 1; }; done
+if [[ "${YES}" -eq 0 ]]; then
+  [[ -r /dev/tty ]] || { echo "ERROR: no /dev/tty — use --yes" >&2; exit 1; }
+  printf "Write %s and %s? [y/N]: " "${MD_OUT}" "${XML_OUT}" > /dev/tty; read -r a < /dev/tty
+  case "${a}" in y|Y|t|T|yes|tak) ;; *) echo "Aborted. Nothing written."; exit 0 ;; esac
+fi
+( set -C; printf '%s\n' "${MD}" > "${MD_OUT}"; printf '%s\n' "${XML}" > "${XML_OUT}" )
+echo "Written: ${MD_OUT}"; echo "Written: ${XML_OUT}"

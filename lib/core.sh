@@ -101,6 +101,38 @@ detect_os_on_device() {
     echo "$found"
 REMOTE_OS
 }
+# v2.3.0: find qemu-img on the host that reads the device. Prints "path | version" or nothing.
+detect_qemu_img_on_target() {
+  local here; here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  { cat "${here}/qemu-img.sh"; echo 'udi_find_qemu_img && echo "${QEMU_IMG_BIN} | ${QEMU_IMG_VERSION}${QEMU_IMG_LD:+ | LD_LIBRARY_PATH=${QEMU_IMG_LD}}"'; } \
+    | run_target "bash -s" | awk 'NF' | tail -n1
+}
+# v2.3.0: read-only partition/OS/boot inspection of the device ON the target (bin/udi-inspect via stdin).
+inspect_device_on_target() {
+  local here; here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  run_target "bash -s -- --source '$1'" < "${here}/bin/udi-inspect"
+}
+# v2.3.0: write <image>.inspect.txt, <image>.vm.md, <image>.libvirt.xml next to the image
+# BEFORE imaging starts (detached jobs never return to write a manifest). Never overwrites (set -C).
+write_vm_artifacts() {
+  local img="$1" path dir name md xml f
+  [[ -n "${INSPECT_KV:-}" ]] || { log_warn "No inspection data — skipping VM how-to files."; return 0; }
+  path="${img#remote:}"; path="${path#local:}"; dir="$(dirname "${path}")"
+  name="$(basename "${path}")"; name="${name%.img}"; name="${name%.qcow2}"; name="${name%.img.zst}"; name="${name%.img.gz}"
+  name="$(vmdef_safe_name "${name}")"
+  md="$(vmdef_howto_md "${INSPECT_KV}" "${path}" "${name}" "$(vmdef_safe_name "${VM_NAS:-NAS}")" 4096 2)"
+  xml="$(vmdef_libvirt_xml "${INSPECT_KV}" "${dir}/${name}-overlay.img" "${name}" 4096 2)"
+  for f in inspect.txt vm.md libvirt.xml; do
+    local body
+    case "${f}" in inspect.txt) body="${INSPECT_KV}" ;; vm.md) body="${md}" ;; libvirt.xml) body="${xml}" ;; esac
+    if [[ "${img}" == remote:* ]]; then
+      printf '%s\n' "${body}" | run_target "mkdir -p '${dir}' && set -C && cat > '${path}.${f}'" >/dev/null || { log_warn "not written (exists?): ${path}.${f}"; continue; }
+    else
+      mkdir -p "${dir}"; ( set -C; printf '%s\n' "${body}" > "${path}.${f}" ) || { log_warn "not written (exists?): ${path}.${f}"; continue; }
+    fi
+    log_info "Written: ${path}.${f}"
+  done
+}
 # Resolve path to image-pipeline.sh (same package as this lib/).
 _udi_pipeline_path() {
   local here; here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -123,7 +155,7 @@ _udi_run_image_pipeline() {
   pipe="$(_udi_pipeline_path)"
   log_info "Progress file: ${rprog}  (percent = bytes read / device size)"
   log_info "Status: ./bin/udi-status --host local --dir '${rdir}' --watch"
-  local env_prefix="DEV='${device}' RPATH='${rpath}' RSHA='${rsha}' RPROG='${rprog}' RBASE='${rbase}' COMP='${compressor}' TOTAL='${total_bytes}' RDIR='${rdir}' DEVICE_LABEL='${device}' JOB_FILE='${rdir}/.udi-job'"
+  local env_prefix="DEV='${device}' RPATH='${rpath}' RSHA='${rsha}' RPROG='${rprog}' RBASE='${rbase}' COMP='${compressor}' TOTAL='${total_bytes}' RDIR='${rdir}' DEVICE_LABEL='${device}' JOB_FILE='${rdir}/.udi-job' FORMAT='${IMAGE_FORMAT_RESOLVED:-stream}' QCOW2_COMP='${QCOW2_COMP:-zlib}' VERIFY='${VERIFY:-content}'"
   bash -c "${env_prefix} bash '${pipe}'"
 }
 
@@ -153,18 +185,21 @@ detach_raw_image_on_nas() {
   ssh -o BatchMode=yes -o ConnectTimeout=10 \
     -o ServerAliveInterval=30 -o ServerAliveCountMax=12 \
     "${SSH_USER}@${HOST}" "mkdir -p $(printf '%q' "${rdir}")" || return 1
-  ssh -o BatchMode=yes -o ConnectTimeout=10 \
-    "${SSH_USER}@${HOST}" "cat > $(printf '%q' "${remote_pipe}")" < "${pipe}" || return 1
+  # v2.3.0: upload qemu-img helpers + pipeline as ONE self-contained script.
+  cat "$(dirname "${pipe}")/qemu-img.sh" "${pipe}" | ssh -o BatchMode=yes -o ConnectTimeout=10 \
+    "${SSH_USER}@${HOST}" "cat > $(printf '%q' "${remote_pipe}")" || return 1
 
   # Write launcher + start screen/nohup. Verify dd actually started.
   verify="$(ssh -o BatchMode=yes -o ConnectTimeout=10 \
     -o ServerAliveInterval=30 -o ServerAliveCountMax=12 \
     "${SSH_USER}@${HOST}" bash -s -- \
     "${device}" "${rpath}" "${rsha}" "${rprog}" "${rbase}" "${compressor}" "${total_bytes}" \
-    "${rdir}" "${session}" "${log}" "${remote_pipe}" "${remote_launch}" << 'REMOTE_DETACH'
+    "${rdir}" "${session}" "${log}" "${remote_pipe}" "${remote_launch}" \
+    "${IMAGE_FORMAT_RESOLVED:-stream}" "${QCOW2_COMP:-zlib}" "${VERIFY:-content}" << 'REMOTE_DETACH'
 set -eu
 DEV="$1"; RPATH="$2"; RSHA="$3"; RPROG="$4"; RBASE="$5"; COMP="$6"; TOTAL="$7"
 RDIR="$8"; SESSION="$9"; LOG="${10}"; PIPE="${11}"; LAUNCH="${12}"
+FORMAT="${13:-stream}"; QCOW2_COMP="${14:-zlib}"; VERIFY="${15:-content}"
 export TERM=vt100
 mkdir -p "${RDIR}"
 : > "${LOG}"
@@ -189,6 +224,9 @@ export TOTAL=$(printf '%q' "${TOTAL}")
 export RDIR=$(printf '%q' "${RDIR}")
 export DEVICE_LABEL=$(printf '%q' "${DEV}")
 export JOB_FILE=$(printf '%q' "${RDIR}/.udi-job")
+export FORMAT=$(printf '%q' "${FORMAT}")
+export QCOW2_COMP=$(printf '%q' "${QCOW2_COMP}")
+export VERIFY=$(printf '%q' "${VERIFY}")
 export STARTED_UTC="\$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 LOG=$(printf '%q' "${LOG}")
 PIPE=$(printf '%q' "${PIPE}")
@@ -233,7 +271,7 @@ while [ "${i}" -lt 20 ]; do
       tail -n 40 "${LOG}" || true
       exit 1
     fi
-    if ps w 2>/dev/null | grep -E "[d]d if=${DEV}|[z]std |[g]zip " >/dev/null 2>&1; then
+    if ps w 2>/dev/null | grep -E "[d]d if=${DEV}|[z]std |[g]zip |[q]emu-img convert" >/dev/null 2>&1; then
       echo "DETACH_VERIFY dd_or_zstd_running"
       ok=1
       break
@@ -252,7 +290,7 @@ done
 echo "----- udi-run.log (head) -----"
 head -n 40 "${LOG}" 2>/dev/null || echo "(no log yet)"
 echo "----- processes -----"
-ps w 2>/dev/null | grep -E "[d]d if=|[z]std |[g]zip |udi-image-pipeline|udi-launch" || true
+ps w 2>/dev/null | grep -E "[d]d if=|[z]std |[g]zip |[q]emu-img |udi-image-pipeline|udi-launch" || true
 ls -lh "${RPATH}" 2>/dev/null || echo "(image not created yet)"
 if [ "${ok}" -ne 1 ]; then
   echo "DETACH_FAIL no_dd_after_wait"
@@ -366,6 +404,8 @@ REMOTE_META
 - **Source Block Device:** \`${target_dev}\` (${dev_gb} GB / ${dev_bytes} bytes)
 - **Detected OS Signatures:** \`${os_sig:-none detected}\`
 - **Imaging Mode:** \`${mode}\` (compressor: \`${compressor}\`)
+- **Image Format:** \`${IMAGE_FORMAT_RESOLVED:-stream}\` (qcow2 = internally compressed, bootable in QNAP Virtualization Station without unpacking)
+- **Inspection (read-only):** \`$(printf '%s\n' "${INSPECT_KV:-}" | awk -F= '/^(os_guess|boot_mode|partition_table|bitlocker)=/{printf "%s=%s ", $1, $2}')\`
 - **Destination Folder:** \`${out_dir}\`
 - **Image Artifact:** \`${img_file}\`
 - **SHA256 Checksum:** \`${sha_val}\`
@@ -374,6 +414,12 @@ REMOTE_META
 
 \`\`\`text
 ${probe_info}
+\`\`\`
+
+## Partition / Boot Inspection (bin/udi-inspect, read-only)
+
+\`\`\`text
+${INSPECT_KV:-unavailable}
 \`\`\`
 MANIFEST_MD
 )

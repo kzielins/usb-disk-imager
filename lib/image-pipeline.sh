@@ -2,10 +2,21 @@
 # SPDX-License-Identifier: MIT
 # Runs ON the machine that can read the block device (usually the NAS).
 # Env (required): DEV RPATH RSHA RPROG RBASE COMP TOTAL RDIR [DEVICE_LABEL]
+# Env (optional, v2.3.0): FORMAT=stream|qcow2 (default stream)  QCOW2_COMP=zlib|zstd (default zlib)
+#                         VERIFY=content|none (default content)   CHUNK_MIB=256
 #
 # QNAP BusyBox often has NO mkfifo — do NOT use named pipes.
-# Pipeline: dd | tee >(sha256sum) | zstd/gzip   (bash process substitution)
-# Progress: percent = bytes read from device (/proc/<dd>/fdinfo) / TOTAL
+# FORMAT=stream (legacy): dd | tee >(sha256sum) | zstd/gzip   (bash process substitution)
+#   Progress: percent = bytes read from device (/proc/<dd>/fdinfo) / TOTAL
+# FORMAT=qcow2 (v2.3.0): internally compressed qcow2 that QNAP Virtualization Station
+#   can boot WITHOUT unpacking. qemu-img cannot read a pipe, so this is 3 stages:
+#   1) qemu-img convert -c reads the device directly  (USB read #1, progress from -p)
+#   2) dd | sha256sum of the raw device                 (USB read #2 — same .sha256 as before)
+#   3) sha256 of the qcow2 guest content (chunked qemu-img dd, no USB read) == stage 2
+#   Trade-off: ~2x USB read time instead of a single pass, but no fifo/nbd/temp-space needed.
+#   The source device is opened read-only by qemu-img (it is a convert SOURCE) and by dd.
+#   Needs lib/qemu-img.sh functions: usb-disk-imager uploads "lib/qemu-img.sh + this file"
+#   as one script; when run from a checkout we source the sibling file.
 #
 # Important: resolve final image path (zst vs gz) BEFORE starting the monitor,
 # otherwise .udi-job and *.progress point at different files and udi-status
@@ -15,6 +26,8 @@ set -o pipefail 2>/dev/null || true
 
 : "${DEV:?}" "${RPATH:?}" "${RSHA:?}" "${RPROG:?}" "${RBASE:?}" "${COMP:?}" "${TOTAL:?}" "${RDIR:?}"
 DEVICE_LABEL="${DEVICE_LABEL:-${DEV}}"
+FORMAT="${FORMAT:-stream}"; QCOW2_COMP="${QCOW2_COMP:-zlib}"; VERIFY="${VERIFY:-content}"; CHUNK_MIB="${CHUNK_MIB:-256}"
+STAGE_NAME="imaging"
 STARTED_UTC="${STARTED_UTC:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 JOB_FILE="${JOB_FILE:-$(dirname "${RPATH}")/.udi-job}"
 
@@ -31,6 +44,26 @@ if [ -z "${BASH_VERSION:-}" ]; then
   exit 1
 fi
 
+if [ "${FORMAT}" = "qcow2" ]; then
+  if ! declare -F udi_find_qemu_img >/dev/null 2>&1; then
+    _here="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo .)"
+    # shellcheck disable=SC1091
+    [ -f "${_here}/qemu-img.sh" ] && . "${_here}/qemu-img.sh"
+  fi
+  if declare -F udi_find_qemu_img >/dev/null 2>&1 && udi_find_qemu_img; then
+    echo "Using qemu-img: ${QEMU_IMG_BIN} (${QEMU_IMG_VERSION})${QEMU_IMG_LD:+ LD_LIBRARY_PATH=${QEMU_IMG_LD}}"
+  else
+    echo "WARN: qemu-img not found on this host — falling back to stream image (.img.zst/.img.gz)."
+    FORMAT=stream
+    case "${RPATH}" in *.qcow2.img) RPATH="${RPATH%.qcow2.img}.img.zst" ;; esac
+    RSHA="${RPATH}.sha256"; RPROG="${RPATH}.progress"; RBASE="$(basename "${RPATH}")"
+  fi
+fi
+if [ "${FORMAT}" = "qcow2" ] && [ -e "${RPATH}" ]; then
+  echo "ERROR: refusing to overwrite existing image: ${RPATH}" >&2
+  exit 1
+fi
+
 # Prefer real zstd binary if present on QTS (often missing from PATH for non-login shells).
 find_zstd() {
   local c
@@ -43,7 +76,9 @@ find_zstd() {
 
 ZSTD_BIN=""
 USE_ZSTD=0
-if [ "${COMP}" = "zstd" ]; then
+if [ "${FORMAT}" = "qcow2" ]; then
+  COMP="qcow2-${QCOW2_COMP}"
+elif [ "${COMP}" = "zstd" ]; then
   if ZSTD_BIN=$(find_zstd); then
     USE_ZSTD=1
     echo "Using zstd: ${ZSTD_BIN}"
@@ -53,7 +88,7 @@ if [ "${COMP}" = "zstd" ]; then
   fi
 fi
 
-if [ "${USE_ZSTD}" -ne 1 ]; then
+if [ "${FORMAT}" != "qcow2" ] && [ "${USE_ZSTD}" -ne 1 ]; then
   case "${RPATH}" in
     *.zst) RPATH="${RPATH%.zst}.gz" ;;
     *.gz) ;;
@@ -97,6 +132,7 @@ rate_bytes_per_sec=${rate}
 eta_seconds=${eta}
 started_utc=${STARTED_UTC}
 compressor=${COMP}
+format=${FORMAT}
 human=${human}
 PROG
   printf "%s\n" "${human}" >&2
@@ -112,6 +148,7 @@ sha256=${RSHA}
 total_bytes=${TOTAL}
 started_utc=${STARTED_UTC}
 compressor=${COMP}
+format=${FORMAT}
 status=running
 JOB
 }
@@ -162,7 +199,7 @@ monitor_dd() {
     fi
     prev_pos="${pos}"
     prev_ts="${now_ts}"
-    write_prog "${pos}" "${pct}" "imaging" "${eta}" "${rate}"
+    write_prog "${pos}" "${pct}" "${STAGE_NAME}" "${eta}" "${rate}"
     sleep 5
   done
 }
@@ -180,17 +217,75 @@ monitor_loop() {
   done
   echo "WARN: dd pid not found — heartbeats use out_bytes only (percent stays 0 until done)"
   while true; do
-    write_prog "0" "0" "imaging" "" "0"
+    write_prog "0" "0" "${STAGE_NAME}" "" "0"
+    sleep 5
+  done
+}
+
+# qemu-img -p progress "(12.34/100%)" -> read_bytes estimate for the .progress file
+monitor_qemu() {
+  local pid="$1" qlog="$2" p pct pos prev_pos=0 prev_ts now_ts dt rate eta
+  prev_ts=$(date +%s)
+  while kill -0 "${pid}" 2>/dev/null; do
+    p=$(tr '\r' '\n' < "${qlog}" 2>/dev/null | sed -n 's/.*(\([0-9.]*\)\/100%).*/\1/p' | tail -n1)
+    p="${p:-0}"; pct="${p%%.*}"; pct="${pct:-0}"
+    pos=$(awk -v t="${TOTAL}" -v p="${p}" 'BEGIN { printf "%.0f", t * p / 100 }')
+    now_ts=$(date +%s); dt=$((now_ts - prev_ts)); rate=0; eta=""
+    if [ "${dt}" -gt 0 ]; then
+      rate=$(( (pos - prev_pos) / dt ))
+      if [ "${rate}" -gt 0 ] && [ "${TOTAL}" -gt "${pos}" ]; then eta=$(( (TOTAL - pos) / rate )); fi
+    fi
+    prev_pos="${pos}"; prev_ts="${now_ts}"
+    write_prog "${pos}" "${pct}" "qcow2-convert" "${eta}" "${rate}"
     sleep 5
   done
 }
 
 write_job
 write_prog "0" "0" "start" "" "0"
+
+rc=0
+if [ "${FORMAT}" = "qcow2" ]; then
+  QLOG="${RPATH}.qemu-img.log"
+  COMP_OPT=""
+  if qimg_supports_compression_type "${QCOW2_COMP}"; then COMP_OPT="-o compression_type=${QCOW2_COMP}"
+  elif qimg_supports_compression_type zlib; then COMP_OPT="-o compression_type=zlib"; echo "WARN: ${QCOW2_COMP} unsupported by this qemu-img — using zlib"
+  else echo "INFO: qemu-img without compression_type option (QEMU < 5.1) — default zlib compression"; fi
+  echo "STAGE 1/3 qcow2-convert: qemu-img convert -p -f raw -O qcow2 -c ${COMP_OPT} ${DEV} ${RPATH}"
+  # shellcheck disable=SC2086
+  qimg convert -p -f raw -O qcow2 -c ${COMP_OPT} "${DEV}" "${RPATH}" > "${QLOG}" 2>&1 &
+  qpid=$!
+  monitor_qemu "${qpid}" "${QLOG}" &
+  mon_pid=$!
+  wait "${qpid}" || rc=$?
+  kill "${mon_pid}" 2>/dev/null || true; wait "${mon_pid}" 2>/dev/null || true
+  tail -n 3 "${QLOG}" 2>/dev/null | tr '\r' '\n' | tail -n 2 || true
+  if [ "${rc}" -eq 0 ]; then
+    echo "STAGE 2/3 sha256: dd if=${DEV} | sha256sum  (raw source hash, second USB read)"
+    STAGE_NAME="sha256"
+    monitor_loop &
+    mon_pid=$!
+    dd if="${DEV}" bs=4M 2>/dev/null | sha256sum | awk -v f="${RBASE}" '{print $1 "  " f}' > "${RSHA}" || rc=$?
+    kill "${mon_pid}" 2>/dev/null || true; wait "${mon_pid}" 2>/dev/null || true
+  fi
+  if [ "${rc}" -eq 0 ] && [ "${VERIFY}" = "content" ]; then
+    echo "STAGE 3/3 verify: sha256(qcow2 guest content) == raw source (chunk ${CHUNK_MIB} MiB temp in ${RDIR})"
+    write_prog "${TOTAL}" "100" "qcow2-verify" "" "0"
+    raw_sha=$(awk '{print $1; exit}' "${RSHA}")
+    con_sha=$(qimg_stream_content "${RPATH}" qcow2 "${RDIR}" $(( CHUNK_MIB * 1048576 )) | sha256sum | awk '{print $1}') || rc=$?
+    if [ "${rc}" -eq 0 ] && [ "${con_sha}" = "${raw_sha}" ]; then
+      echo "VERIFY_OK content_sha256=${con_sha}"
+      printf '%s  %s\n# sha256 of the GUEST-VISIBLE raw content (== source disk), not of the qcow2 file bytes\n' "${con_sha}" "${RBASE}" > "${RPATH}.content-sha256.txt"
+    else
+      echo "VERIFY_FAIL raw=${raw_sha} qcow2_content=${con_sha:-error}" >&2
+      rc=1
+    fi
+  fi
+  [ "${rc}" -eq 0 ] && chmod a-w "${RPATH}" 2>/dev/null || true
+else
 monitor_loop &
 mon_pid=$!
 
-rc=0
 if [ "${USE_ZSTD}" -eq 1 ]; then
   dd if="${DEV}" bs=4M 2>/dev/null \
     | tee >(sha256sum | awk -v f="${RBASE}" '{print $1 "  " f}' > "${RSHA}") \
@@ -205,6 +300,7 @@ fi
 
 kill "${mon_pid}" 2>/dev/null || true
 wait "${mon_pid}" 2>/dev/null || true
+fi
 
 final_pos="${TOTAL}"
 [ "${TOTAL}" -gt 0 ] || final_pos="$(out_bytes)"

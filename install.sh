@@ -17,11 +17,15 @@ chmod +x "${TARGET_LIB}/bin/usb-disk-imager" \
   "${TARGET_LIB}/bin/udi-status" \
   "${TARGET_LIB}/bin/udi-watch-progress" \
   "${TARGET_LIB}/bin/udi-rsync-run" \
-  "${TARGET_LIB}/lib/image-pipeline.sh"
+  "${TARGET_LIB}/lib/image-pipeline.sh" \
+  "${TARGET_LIB}/bin/udi-inspect" \
+  "${TARGET_LIB}/bin/udi-to-qcow2" \
+  "${TARGET_LIB}/bin/udi-vm-def"
 ln -sf "${TARGET_LIB}/bin/usb-disk-imager" "${TARGET_BIN}/usb-disk-imager"
 ln -sf "${TARGET_LIB}/bin/udi-status" "${TARGET_BIN}/udi-status"
 ln -sf "${TARGET_LIB}/bin/udi-watch-progress" "${TARGET_BIN}/udi-watch-progress"
 ln -sf "${TARGET_LIB}/bin/udi-rsync-run" "${TARGET_BIN}/udi-rsync-run"
+for t in udi-inspect udi-to-qcow2 udi-vm-def udi-diag; do ln -sf "${TARGET_LIB}/bin/${t}" "${TARGET_BIN}/${t}"; done
 echo "Installed usb-disk-imager + udi-status + udi-rsync-run to ${TARGET_BIN}/"
 if [[ -n "${CRON_SCHEDULE}" ]]; then
   CRON_CMD="${CRON_SCHEDULE} ${TARGET_BIN}/usb-disk-imager --host local --all-usb --os-only --auto-unmount --yes --execute >> /tmp/usb-disk-imager-cron.log 2>&1"
