@@ -1,6 +1,6 @@
 # HOWTO — uruchom zrzut dysku na Macu (obraz zostaje na NAS)
 
-Repo: [usb-disk-imager](https://github.com/kzielins/usb-disk-imager) | v2.3.1+
+Repo: [usb-disk-imager](https://github.com/kzielins/usb-disk-imager) | v2.3.2+
 
 Mac **nie** kopiuje całego dysku. Czyta master z NAS (tylko odczyt). Zapisy Windows/Linux idą do **nakładki** na dysku Maca.
 
