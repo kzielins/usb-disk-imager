@@ -11,7 +11,7 @@
 # --execute creates the overlay (if missing) and starts QEMU.
 # Convert of an old .img.gz/.img.zst to qcow2 is a separate long NAS job (--convert).
 set -euo pipefail
-VERSION="2.3.1"
+VERSION="2.3.2"
 
 HOST="" USER_NAME="admin" DIR="" IMAGE="" PLAYER="qemu" EXECUTE=0 YES=0
 CONVERT=0 FRESH=0 HEADLESS=0 MEM_MIB=4096 VCPU=2 SHARE="" MOUNT_POINT=""
@@ -104,8 +104,15 @@ remote() {
 }
 
 # List candidate images in the job dir (newest first). Prints one path per line.
+# Do NOT use a remote glob: QNAP ash leaves unmatched *.qcow2.img literal, ls fails,
+# and 2>/dev/null hid the real .img.gz that is sitting in the folder.
 list_images() {
-  remote "ls -1t $(printf '%q' "${DIR}")/*.qcow2.img $(printf '%q' "${DIR}")/*.img.gz $(printf '%q' "${DIR}")/*.img.zst $(printf '%q' "${DIR}")/*.img 2>/dev/null || true"
+  remote "d=$(printf '%q' "${DIR}"); [ -d \"\$d\" ] || { echo \"NO_DIR \$d\" >&2; exit 2; }; find \"\$d\" -maxdepth 1 -type f \\( -name '*.qcow2.img' -o -name '*.img.gz' -o -name '*.img.zst' -o -name '*.img' \\) -print 2>/dev/null"
+}
+
+dump_dir() {
+  echo "----- listing ${USER_NAME}@${HOST}:${DIR} -----" >&2
+  remote "d=$(printf '%q' "${DIR}"); if [ ! -d \"\$d\" ]; then echo \"NO_DIR \$d\"; ls -la \"\$(dirname \"\$d\")\" 2>&1 | head -n 40; exit 0; fi; ls -la \"\$d\"" >&2 || true
 }
 
 pick_image() {
@@ -315,7 +322,10 @@ start_convert_on_nas() {
 }
 
 # ---------- main ----------
-REMOTE_IMG="$(pick_image "${IMAGE}")" || die "no image found in ${DIR} (need *.qcow2.img or *.img.gz / *.img.zst)"
+REMOTE_IMG="$(pick_image "${IMAGE}")" || {
+  dump_dir
+  die "no image found in ${DIR} (need *.qcow2.img or *.img.gz / *.img.zst). See listing above."
+}
 KIND="$(kind_of "${REMOTE_IMG}")"
 STEM="$(basename "${REMOTE_IMG}")"
 STEM="${STEM%.qcow2.img}"; STEM="${STEM%.img.gz}"; STEM="${STEM%.img.zst}"; STEM="${STEM%.img}"
