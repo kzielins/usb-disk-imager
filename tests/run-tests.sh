@@ -4,7 +4,7 @@ export XDG_STATE_HOME="$(mktemp -d)" XDG_CONFIG_HOME="$(mktemp -d)"
 PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"; BIN="${PKG_DIR}/bin/usb-disk-imager"
 log_info() { :; }; log_err() { :; }; run_target() { echo ""; }
 echo "[1/8] Version & help..."
-"${BIN}" --version | grep >/dev/null "2.3.0"
+"${BIN}" --version | grep >/dev/null "2.3.1"
 grep -q "detach_raw_image_on_nas" "${PKG_DIR}/lib/core.sh"
 grep -q "UDI_DETACHED" "${PKG_DIR}/bin/usb-disk-imager"
 grep -q "MSG_DETACH_ASK_MENU" "${PKG_DIR}/i18n/pl.sh"
@@ -34,7 +34,11 @@ grep -q "git reset --hard origin/main" "${PKG_DIR}/docs/HOWTO-MAC-TO-NAS.md"
 grep -q "./bin/usb-disk-imager --host" "${PKG_DIR}/docs/HOWTO-MAC-TO-NAS.md"
 grep -q "DETACHED\|detach\|screen -r udi-sdc" "${PKG_DIR}/docs/HOWTO-MAC-TO-NAS.md"
 grep -q "udi-status" "${PKG_DIR}/README.md"
-grep -q "2.3.0" "${PKG_DIR}/README.md"
+grep -q "2.3.1" "${PKG_DIR}/README.md"
+test -x "${PKG_DIR}/bin/udi-mac-boot"
+"${PKG_DIR}/bin/udi-mac-boot" --help | grep >/dev/null "udi-mac-boot"
+grep -q "mac-boot" "${PKG_DIR}/Makefile"
+grep -q "HOWTO-MAC-BOOT" "${PKG_DIR}/README.md"
 grep -q "udi-diag" "${PKG_DIR}/docs/HOWTO-MAC-TO-NAS.md"
 grep -q 'mkdir -p' "${PKG_DIR}/bin/udi-rsync-run"
 # udi-status: parse synthetic progress (real % formula)
@@ -79,9 +83,9 @@ echo "[6/8] Mounted partition guard..."
 if check_not_mounted "/dev/sde" "/dev/sde1 on /mnt/usb type ext4 (rw)"; then exit 1; fi
 check_not_mounted "/dev/sdf" "/dev/sde1 on /mnt/usb type ext4 (rw)"
 echo "[7/8] Syntax & zero private host/IP leaks..."
-bash -n "${BIN}" "${PKG_DIR}/bin/udi-inspect" "${PKG_DIR}/bin/udi-to-qcow2" "${PKG_DIR}/bin/udi-vm-def" "${PKG_DIR}/lib/"*.sh "${PKG_DIR}/i18n/"*.sh "${PKG_DIR}/tests/"*.sh "${PKG_DIR}/install.sh"
+bash -n "${BIN}" "${PKG_DIR}/bin/udi-inspect" "${PKG_DIR}/bin/udi-to-qcow2" "${PKG_DIR}/bin/udi-vm-def" "${PKG_DIR}/bin/udi-mac-boot" "${PKG_DIR}/lib/"*.sh "${PKG_DIR}/i18n/"*.sh "${PKG_DIR}/tests/"*.sh "${PKG_DIR}/install.sh"
 if grep -rnE "kznas|192\.168\.|100\.95\." "${PKG_DIR}/bin" "${PKG_DIR}/lib" "${PKG_DIR}/i18n"; then exit 1; fi
-echo "[8/8] qcow2 (v2.3.0): options, helpers, inspect, pipeline, converter..."
+echo "[8/8] qcow2 (v2.3.0+): options, helpers, inspect, pipeline, converter, mac-boot..."
 grep -q 'cat "$(dirname "${pipe}")/qemu-img.sh"' "${PKG_DIR}/lib/core.sh"
 grep -q "FORMAT=qcow2" "${PKG_DIR}/lib/image-pipeline.sh"
 test -f "${PKG_DIR}/docs/WNIOSKI-QCOW2-QNAP.md"
@@ -110,6 +114,17 @@ if command -v qemu-img >/dev/null 2>&1 && command -v sfdisk >/dev/null 2>&1; the
   qemu-img info "${T}/c/d.qcow2.img" | grep -q "file format: qcow2"
   if "${PKG_DIR}/bin/udi-to-qcow2" --in "${T}/c/d.img.gz" --size-bytes 67108864 --execute --yes >/dev/null 2>&1; then echo "FAIL: overwrite allowed"; exit 1; fi
   "${PKG_DIR}/bin/udi-vm-def" --image "${T}/c/d.qcow2.img" --nas NAS2 | grep >/dev/null "machine='q35'"
+  # mac-boot dry-run writes nothing; --execute --player print creates a local overlay only
+  export XDG_STATE_HOME="${T}/state"
+  BOOT_DRY=$("${PKG_DIR}/bin/udi-mac-boot" --host local --dir "${T}/c" --image d.qcow2.img --player print)
+  echo "${BOOT_DRY}" | grep >/dev/null "DRY-RUN"
+  [ ! -e "${T}/state/usb-disk-imager/mac-boot/overlays/d-overlay.qcow2" ]
+  BOOT_EX=$("${PKG_DIR}/bin/udi-mac-boot" --host local --dir "${T}/c" --image d.qcow2.img --player print --headless --execute --yes)
+  echo "${BOOT_EX}" | grep >/dev/null "READY overlay="
+  test -f "${T}/state/usb-disk-imager/mac-boot/overlays/d-overlay.qcow2"
+  qemu-img info "${T}/state/usb-disk-imager/mac-boot/overlays/d-overlay.qcow2" | grep -q "backing file"
+  # master stays the converted image
+  qemu-img info "${T}/c/d.qcow2.img" | grep -q "file format: qcow2"
   chmod -R u+w "${T}"; rm -rf "${T}"
 else
   echo "  (skip functional qcow2 tests: qemu-img/sfdisk not installed)"

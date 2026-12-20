@@ -107,3 +107,5 @@ ssh -t admin@<nas> 'bash /tmp/udi/bin/udi-vm-def --image /share/homes/<user>/ima
 ```
 
 **C. Start VM:** otwórz `<plik>.qcow2.img.vm.md` (obok obrazu) i przejdź kroki: nakładka → **Create Virtual Machine** → **Use existing image** → **SATA** → **BIOS** jak w inspekcji → sieć izolowana.
+
+**D. Start tego samego obrazu na Macu** (master zostaje na NAS): [HOWTO-MAC-BOOT.md](HOWTO-MAC-BOOT.md) — jedna komenda `make mac-boot HOST=<nas> DIR=…`.

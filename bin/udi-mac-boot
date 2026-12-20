@@ -1,0 +1,462 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Author: Krzysztof Zielinski <https://github.com/kzielins>
+# udi-mac-boot — boot a usb-disk-imager disk image ON THE MAC.
+# The image stays on the NAS. Mac only reads the master and writes to a LOCAL overlay.
+#
+# Why overlay: compressed qcow2 is read-only in practice (guest writes are uncompressed).
+# Master stays chmod a-w. Windows/Linux writes go to ~/Library/.../overlays/.
+#
+# Default = DRY-RUN (prints the plan, writes nothing, starts nothing).
+# --execute creates the overlay (if missing) and starts QEMU.
+# Convert of an old .img.gz/.img.zst to qcow2 is a separate long NAS job (--convert).
+set -euo pipefail
+VERSION="2.3.1"
+
+HOST="" USER_NAME="admin" DIR="" IMAGE="" PLAYER="qemu" EXECUTE=0 YES=0
+CONVERT=0 FRESH=0 HEADLESS=0 MEM_MIB=4096 VCPU=2 SHARE="" MOUNT_POINT=""
+
+usage() {
+  cat << 'USAGE'
+Usage:
+  udi-mac-boot --host <nas|local> [--user admin] --dir <job-folder> [options]
+
+  --image <file>     Image name or path (.qcow2.img preferred; .img.gz/.img.zst = need convert)
+  --player qemu|print
+                     qemu = start the VM window (default). print = only write overlay + command
+  --convert          If only .img.gz/.img.zst exists: start NAS convert to qcow2 (screen), then stop
+  --fresh            Replace the local overlay (old overlay moved to .bak-UTC, not deleted)
+  --headless         QEMU without a window (tests). Mac default is a cocoa window
+  --memory-mib N     RAM (default 4096)
+  --vcpus N          CPUs (default 2)
+  --share <name>     SMB share to mount on Mac (default: first path segment after /share/)
+  --mount <dir>      Existing Mac mount of that share (skip auto-mount)
+  --execute          Do the writes / start the VM (default: dry-run)
+  --yes              Skip the [y/N] question
+  -v, --version | -h, --help
+
+ALWAYS on Mac first:
+  cd ~/src/usb-disk-imager && git fetch origin main && git switch main && git pull --ff-only
+
+One command (dry-run):
+  make mac-boot HOST=<nas> DIR=/share/homes/<user>/images_vmware/<job>
+
+Start VM:
+  make mac-boot HOST=<nas> DIR=... EXECUTE=1
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -H|--host) HOST="$2"; shift 2 ;;
+    -u|--user) USER_NAME="$2"; shift 2 ;;
+    --dir) DIR="$2"; shift 2 ;;
+    --image) IMAGE="$2"; shift 2 ;;
+    --player) PLAYER="$2"; shift 2 ;;
+    --convert) CONVERT=1; shift ;;
+    --fresh) FRESH=1; shift ;;
+    --headless) HEADLESS=1; shift ;;
+    --memory-mib) MEM_MIB="$2"; shift 2 ;;
+    --vcpus) VCPU="$2"; shift 2 ;;
+    --share) SHARE="$2"; shift 2 ;;
+    --mount) MOUNT_POINT="$2"; shift 2 ;;
+    --execute) EXECUTE=1; shift ;;
+    --dry-run) EXECUTE=0; shift ;;
+    --yes) YES=1; shift ;;
+    -v|--version) echo "udi-mac-boot ${VERSION}"; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
+  esac
+done
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+[[ -n "${HOST}" && -n "${DIR}" ]] || { usage; exit 1; }
+case "${PLAYER}" in qemu|print) ;; *) die "--player must be qemu or print" ;; esac
+[[ "${MEM_MIB}" =~ ^[0-9]+$ && "${VCPU}" =~ ^[0-9]+$ ]] || die "--memory-mib/--vcpus must be numbers"
+DIR="${DIR#remote:}"; DIR="${DIR#local:}"
+DIR="${DIR%/}"
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PKG="$(cd "${HERE}/.." && pwd)"
+# shellcheck source=../lib/qemu-img.sh
+source "${PKG}/lib/qemu-img.sh"
+# shellcheck source=../lib/vmdef.sh
+source "${PKG}/lib/vmdef.sh"
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  STATE_ROOT="${HOME}/Library/Application Support/usb-disk-imager"
+else
+  STATE_ROOT="${XDG_STATE_HOME:-${HOME}/.local/state}/usb-disk-imager"
+fi
+STATE="${STATE_ROOT}/mac-boot"
+OVERLAY_DIR="${STATE}/overlays"
+MNT_ROOT="${STATE}/mnt"
+mkdir -p "${OVERLAY_DIR}" "${MNT_ROOT}" 2>/dev/null || true
+
+remote() {
+  if [[ "${HOST}" == "local" ]]; then
+    bash -lc "$1"
+  else
+    ssh -o BatchMode=yes -o ConnectTimeout=15 \
+      -o ServerAliveInterval=30 -o ServerAliveCountMax=12 \
+      "${USER_NAME}@${HOST}" "$1"
+  fi
+}
+
+# List candidate images in the job dir (newest first). Prints one path per line.
+list_images() {
+  remote "ls -1t $(printf '%q' "${DIR}")/*.qcow2.img $(printf '%q' "${DIR}")/*.img.gz $(printf '%q' "${DIR}")/*.img.zst $(printf '%q' "${DIR}")/*.img 2>/dev/null || true"
+}
+
+pick_image() {
+  local want="$1" line base
+  if [[ -n "${want}" ]]; then
+    case "${want}" in
+      /*) printf '%s\n' "${want}"; return 0 ;;
+      *) printf '%s\n' "${DIR}/${want}"; return 0 ;;
+    esac
+  fi
+  # Prefer newest qcow2, else newest stream image.
+  while IFS= read -r line; do
+    [[ "${line}" == *.qcow2.img ]] && { printf '%s\n' "${line}"; return 0; }
+  done < <(list_images)
+  while IFS= read -r line; do
+    base="$(basename "${line}")"
+    case "${base}" in
+      *.img.gz|*.img.zst|*.qcow2.img) printf '%s\n' "${line}"; return 0 ;;
+    esac
+  done < <(list_images)
+  return 1
+}
+
+kind_of() {
+  case "$1" in
+    *.qcow2.img|*.qcow2) echo qcow2 ;;
+    *.img.gz|*.gz) echo gzip ;;
+    *.img.zst|*.zst) echo zstd ;;
+    *.img) echo raw ;;
+    *) echo unknown ;;
+  esac
+}
+
+share_from_dir() {
+  # /share/homes/user/... → homes ; /share/CACHEDEV1_DATA/foo → CACHEDEV1_DATA is not a share name.
+  # QNAP SMB share is usually the second component: /share/<share>/...
+  local d="$1"
+  if [[ "${d}" == /share/* ]]; then
+    printf '%s\n' "${d#/share/}" | awk -F/ '{print $1}'
+  else
+    printf '%s\n' "$(basename "${d}")"
+  fi
+}
+
+rel_inside_share() {
+  local d="$1" share="$2"
+  if [[ "${d}" == /share/"${share}"/* ]]; then
+    printf '%s\n' "${d#/share/${share}/}"
+  elif [[ "${d}" == /share/"${share}" ]]; then
+    printf '%s\n' ""
+  else
+    printf '%s\n' "${d}"
+  fi
+}
+
+find_qemu_system() {
+  local c
+  for c in qemu-system-x86_64 /opt/homebrew/bin/qemu-system-x86_64 /usr/local/bin/qemu-system-x86_64 /usr/bin/qemu-system-x86_64; do
+    if command -v "${c}" >/dev/null 2>&1; then command -v "${c}"; return 0; fi
+    [[ -x "${c}" ]] && { printf '%s\n' "${c}"; return 0; }
+  done
+  return 1
+}
+
+find_ovmf_code() {
+  local c brew_p
+  brew_p=""
+  command -v brew >/dev/null 2>&1 && brew_p="$(brew --prefix 2>/dev/null || true)"
+  for c in \
+    "${brew_p}/share/qemu/edk2-x86_64-code.fd" \
+    /opt/homebrew/share/qemu/edk2-x86_64-code.fd \
+    /usr/local/share/qemu/edk2-x86_64-code.fd \
+    /usr/share/OVMF/OVMF_CODE_4M.fd \
+    /usr/share/OVMF/OVMF_CODE.fd \
+    /usr/share/edk2/ovmf/OVMF_CODE.fd \
+    /usr/share/qemu/OVMF_CODE.fd; do
+    [[ -n "${c}" && -f "${c}" ]] && { printf '%s\n' "${c}"; return 0; }
+  done
+  return 1
+}
+
+find_ovmf_vars_template() {
+  local c brew_p
+  brew_p=""
+  command -v brew >/dev/null 2>&1 && brew_p="$(brew --prefix 2>/dev/null || true)"
+  for c in \
+    "${brew_p}/share/qemu/edk2-i386-vars.fd" \
+    /opt/homebrew/share/qemu/edk2-i386-vars.fd \
+    /usr/local/share/qemu/edk2-i386-vars.fd \
+    /usr/share/OVMF/OVMF_VARS_4M.fd \
+    /usr/share/OVMF/OVMF_VARS.fd; do
+    [[ -n "${c}" && -f "${c}" ]] && { printf '%s\n' "${c}"; return 0; }
+  done
+  return 1
+}
+
+mac_arch_note() {
+  if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
+    echo "NOTE: this Mac is Apple Silicon. The USB disk is x86 Windows/Linux → QEMU emulates the CPU (slow, but a real boot test)."
+  fi
+}
+
+ensure_qemu_mac() {
+  if find_qemu_system >/dev/null; then return 0; fi
+  echo "QEMU is missing on this Mac."
+  echo "Install once (Homebrew):"
+  echo "  brew install qemu"
+  return 1
+}
+
+# Mount NAS share read-only on Mac. Prints the local path of the job dir.
+resolve_local_dir() {
+  local share rel cand
+  if [[ "${HOST}" == "local" ]]; then
+    printf '%s\n' "${DIR}"
+    return 0
+  fi
+  if [[ -n "${MOUNT_POINT}" ]]; then
+    share="${SHARE:-$(share_from_dir "${DIR}")}"
+    rel="$(rel_inside_share "${DIR}" "${share}")"
+    if [[ -n "${rel}" ]]; then printf '%s\n' "${MOUNT_POINT%/}/${rel}"; else printf '%s\n' "${MOUNT_POINT%/}"; fi
+    return 0
+  fi
+  share="${SHARE:-$(share_from_dir "${DIR}")}"
+  rel="$(rel_inside_share "${DIR}" "${share}")"
+  # Already mounted by Finder?
+  for cand in "/Volumes/${share}" "/Volumes/${share}-1"; do
+    if [[ -d "${cand}" ]]; then
+      if [[ -n "${rel}" ]]; then printf '%s\n' "${cand}/${rel}"; else printf '%s\n' "${cand}"; fi
+      return 0
+    fi
+  done
+  # sshfs if present
+  if command -v sshfs >/dev/null 2>&1; then
+    local mp="${MNT_ROOT}/${HOST}-${share}"
+    mkdir -p "${mp}"
+    if ! mount | grep -q " ${mp} "; then
+      if [[ "${EXECUTE}" -eq 1 ]]; then
+        sshfs -o reconnect,ro,defer_permissions,noappledouble \
+          "${USER_NAME}@${HOST}:/share/${share}" "${mp}" \
+          || die "sshfs mount failed. Mount the share in Finder (smb://${HOST}/${share}) and rerun with --mount /Volumes/${share}"
+      fi
+    fi
+    if [[ -n "${rel}" ]]; then printf '%s\n' "${mp}/${rel}"; else printf '%s\n' "${mp}"; fi
+    return 0
+  fi
+  # Last resort: tell the operator to mount SMB. Dry-run can still print the plan using the NAS path.
+  echo "NEED_MOUNT share=${share} smb=smb://${HOST}/${share}" >&2
+  printf '%s\n' "/Volumes/${share}/${rel}"
+}
+
+# Inspect locally if the file is visible; else inspect on NAS with a copied helper is heavy.
+# For dry-run we only need firmware guess from a sidecar .inspect.txt if present.
+read_inspect() {
+  local remote_img="$1" local_img="$2" side
+  side="${remote_img}.inspect.txt"
+  if remote "test -f $(printf '%q' "${side}")"; then
+    remote "cat $(printf '%q' "${side}")"
+    return 0
+  fi
+  if [[ -f "${local_img}" && -x "${HERE}/udi-inspect" ]]; then
+    "${HERE}/udi-inspect" --source "${local_img}" 2>/dev/null || true
+    return 0
+  fi
+  # Minimal fallback
+  echo "os_guess=unknown"
+  echo "recommend_firmware=UEFI"
+  echo "boot_mode=UEFI"
+  echo "bitlocker=unknown"
+}
+
+start_convert_on_nas() {
+  local src="$1" stem tools session
+  stem="$(basename "${src}")"
+  stem="${stem%.img.gz}"; stem="${stem%.img.zst}"; stem="${stem%.gz}"; stem="${stem%.zst}"
+  tools="${DIR}/.udi-tools"
+  session="udi-conv"
+  echo "Convert plan: ${src} → ${DIR}/${stem}.qcow2.img"
+  echo "Needs free space ≈ full disk size for a temp raw file (never /tmp on QNAP)."
+  remote "df -h $(printf '%q' "${DIR}") | tail -n1"
+  if [[ "${EXECUTE}" -eq 0 ]]; then
+    echo "[DRY-RUN] would upload udi-to-qcow2 and start screen ${session} on ${HOST}."
+    echo "Re-run with --convert --execute to start. Do NOT start while a dump is still writing ${src}."
+    return 0
+  fi
+  # Refuse if a dump still looks alive
+  if remote "ps w 2>/dev/null | grep -E '[d]d if=|[g]zip |[z]std ' | grep -v grep" | grep -q .; then
+    die "a dump process is still running on ${HOST}. Wait until it finishes, then convert."
+  fi
+  remote "mkdir -p $(printf '%q' "${tools}/bin") $(printf '%q' "${tools}/lib")"
+  if [[ "${HOST}" == "local" ]]; then
+    cp "${PKG}/bin/udi-to-qcow2" "${tools}/bin/"
+    cp "${PKG}/lib/qemu-img.sh" "${tools}/lib/"
+    chmod +x "${tools}/bin/udi-to-qcow2"
+    bash "${tools}/bin/udi-to-qcow2" --in "${src}" --execute --yes
+    return 0
+  fi
+  scp -o BatchMode=yes -o ConnectTimeout=15 \
+    "${PKG}/bin/udi-to-qcow2" "${USER_NAME}@${HOST}:${tools}/bin/" >/dev/null
+  scp -o BatchMode=yes -o ConnectTimeout=15 \
+    "${PKG}/lib/qemu-img.sh" "${USER_NAME}@${HOST}:${tools}/lib/" >/dev/null
+  remote "chmod +x $(printf '%q' "${tools}/bin/udi-to-qcow2")"
+  ssh -o BatchMode=yes "${USER_NAME}@${HOST}" \
+    "export TERM=vt100; screen -S ${session} -X quit >/dev/null 2>&1 || true; screen -dmS ${session} bash --noprofile --norc $(printf '%q' "${tools}/bin/udi-to-qcow2") --in $(printf '%q' "${src}") --execute --yes; screen -ls || true"
+  echo "CONVERT_DETACHED screen=${session}"
+  echo "Monitor: ssh ${USER_NAME}@${HOST} 'ls -lh $(printf '%q' "${DIR}")/*.qcow2.img $(printf '%q' "${DIR}")/*.part 2>/dev/null; tail -20 $(printf '%q' "${DIR}")/*.convert-*.log 2>/dev/null'"
+}
+
+# ---------- main ----------
+REMOTE_IMG="$(pick_image "${IMAGE}")" || die "no image found in ${DIR} (need *.qcow2.img or *.img.gz / *.img.zst)"
+KIND="$(kind_of "${REMOTE_IMG}")"
+STEM="$(basename "${REMOTE_IMG}")"
+STEM="${STEM%.qcow2.img}"; STEM="${STEM%.img.gz}"; STEM="${STEM%.img.zst}"; STEM="${STEM%.img}"
+SAFE="$(vmdef_safe_name "${STEM}")"
+OVERLAY="${OVERLAY_DIR}/${SAFE}-overlay.qcow2"
+VARS_LOCAL="${OVERLAY_DIR}/${SAFE}-OVMF_VARS.fd"
+
+echo "================================================================================"
+echo "  udi-mac-boot v${VERSION} | $( [[ ${EXECUTE} -eq 1 ]] && echo 'EXECUTE' || echo 'DRY-RUN (nothing started)')"
+echo "  Host:     ${USER_NAME}@${HOST}"
+echo "  Job dir:  ${DIR}"
+echo "  Image:    ${REMOTE_IMG} (${KIND})"
+echo "  Overlay:  ${OVERLAY}  (writes stay on this Mac)"
+echo "  Player:   ${PLAYER}"
+mac_arch_note
+echo "================================================================================"
+
+if [[ "${KIND}" != "qcow2" ]]; then
+  echo "This file is ${KIND}, not qcow2. A Mac VM cannot boot .img.gz/.img.zst without unpacking."
+  echo "Step A: convert ON THE NAS to ${STEM}.qcow2.img (master stays on NAS)."
+  if [[ "${CONVERT}" -eq 1 ]]; then
+    start_convert_on_nas "${REMOTE_IMG}"
+    exit 0
+  fi
+  echo "Re-run with --convert (dry-run) or --convert --execute to start the NAS convert."
+  echo "After convert finishes, run the same mac-boot command again."
+  exit 0
+fi
+
+LOCAL_DIR="$(resolve_local_dir)"
+LOCAL_IMG="${LOCAL_DIR}/$(basename "${REMOTE_IMG}")"
+echo "  Local master (read-only view): ${LOCAL_IMG}"
+
+KV="$(read_inspect "${REMOTE_IMG}" "${LOCAL_IMG}")"
+FW="$(vmdef_kv "${KV}" recommend_firmware)"
+OS="$(vmdef_kv "${KV}" os_guess)"
+BL="$(vmdef_kv "${KV}" bitlocker)"
+[[ -n "${FW}" ]] || FW="UEFI"
+echo "  OS guess: ${OS:-unknown}   firmware: ${FW}   BitLocker: ${BL:-unknown}"
+[[ "${BL}" == "yes" ]] && echo "  BitLocker: VM may ask for the 48-digit recovery key. Keep it out of chat/git."
+
+QEMU_BIN="$(find_qemu_system || true)"
+OVMF_CODE="$(find_ovmf_code || true)"
+echo "  qemu-system-x86_64: ${QEMU_BIN:-MISSING (brew install qemu)}"
+[[ "${FW}" == "UEFI" ]] && echo "  UEFI firmware: ${OVMF_CODE:-MISSING}"
+
+# Build the qemu command (used by dry-run print and execute).
+build_qemu_cmd() {
+  local display="cocoa"
+  [[ "$(uname -s)" != "Darwin" ]] && display="gtk"
+  [[ "${HEADLESS}" -eq 1 ]] && display="none"
+  local accel="tcg"
+  if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "x86_64" ]]; then accel="hvf:tcg"
+  elif [[ "$(uname -s)" == "Linux" && -r /dev/kvm ]]; then accel="kvm:tcg"
+  fi
+  printf '%q ' "${QEMU_BIN:-qemu-system-x86_64}"
+  printf '%q ' -name "udi-${SAFE}" -machine q35 -accel "${accel}" -m "${MEM_MIB}" -smp "${VCPU}"
+  printf '%q ' -drive "file=${OVERLAY},format=qcow2,if=none,id=hd0,cache=writeback"
+  printf '%q ' -device ahci,id=ahci -device ide-hd,drive=hd0,bus=ahci.0
+  printf '%q ' -nic none -vga std -display "${display}"
+  if [[ "${FW}" == "UEFI" && -n "${OVMF_CODE}" ]]; then
+    printf '%q ' -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}"
+    printf '%q ' -drive "if=pflash,format=raw,file=${VARS_LOCAL}"
+  fi
+  printf '\n'
+}
+
+echo ""
+echo "QEMU command:"
+echo "  $(build_qemu_cmd)"
+echo ""
+echo "Master stays on NAS, read-only. Closing the QEMU window stops only the Mac VM."
+
+if [[ "${EXECUTE}" -eq 0 ]]; then
+  echo "[DRY-RUN] Nothing mounted for write, no overlay, no VM. Add --execute to start."
+  if [[ -z "${QEMU_BIN}" ]]; then echo "Before --execute: brew install qemu"; fi
+  exit 0
+fi
+
+if [[ "${YES}" -eq 0 ]]; then
+  [[ -r /dev/tty ]] || die "no /dev/tty — use --yes"
+  printf "Start Mac VM from overlay (master on NAS untouched)? [y/N]: " > /dev/tty
+  read -r ans < /dev/tty
+  case "${ans}" in y|Y|t|T|yes|tak|TAK) ;; *) echo "Aborted."; exit 0 ;; esac
+fi
+
+ensure_qemu_mac || die "install qemu first"
+[[ -n "${QEMU_BIN}" ]] || QEMU_BIN="$(find_qemu_system)"
+udi_find_qemu_img || die "qemu-img missing (comes with brew qemu / qemu-utils)"
+
+# Re-resolve after possible mount
+LOCAL_DIR="$(resolve_local_dir)"
+LOCAL_IMG="${LOCAL_DIR}/$(basename "${REMOTE_IMG}")"
+[[ -f "${LOCAL_IMG}" ]] || die "master not visible at ${LOCAL_IMG}. Mount smb://${HOST}/$(share_from_dir "${DIR}") in Finder, then rerun with --mount /Volumes/$(share_from_dir "${DIR}")"
+
+mkdir -p "${OVERLAY_DIR}"
+if [[ "${FRESH}" -eq 1 && -f "${OVERLAY}" ]]; then
+  mv "${OVERLAY}" "${OVERLAY}.bak-$(date -u +%Y%m%dT%H%M%SZ)"
+fi
+if [[ ! -f "${OVERLAY}" ]]; then
+  # Backing file = local view of the NAS master. Overlay lives on the Mac disk.
+  qimg create -f qcow2 -F qcow2 -b "${LOCAL_IMG}" "${OVERLAY}"
+  echo "Created overlay: ${OVERLAY}"
+else
+  echo "Reusing overlay: ${OVERLAY}"
+fi
+
+if [[ "${FW}" == "UEFI" ]]; then
+  [[ -n "${OVMF_CODE}" ]] || die "UEFI firmware not found. On Mac: brew install qemu (ships edk2)."
+  if [[ ! -f "${VARS_LOCAL}" ]]; then
+    vt="$(find_ovmf_vars_template || true)"
+    if [[ -n "${vt}" ]]; then cp "${vt}" "${VARS_LOCAL}"
+    else
+      # Minimal empty vars file is not valid; create a zeroed 128KiB/540KiB placeholder only if template missing.
+      die "UEFI VARS template not found next to ${OVMF_CODE}"
+    fi
+  fi
+fi
+
+CMD=( "${QEMU_BIN}" -name "udi-${SAFE}" -machine q35 -m "${MEM_MIB}" -smp "${VCPU}"
+  -drive "file=${OVERLAY},format=qcow2,if=none,id=hd0,cache=writeback"
+  -device ahci,id=ahci -device "ide-hd,drive=hd0,bus=ahci.0"
+  -nic none -vga std )
+if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "x86_64" ]]; then CMD+=( -accel hvf -accel tcg )
+elif [[ "$(uname -s)" == "Linux" && -r /dev/kvm ]]; then CMD+=( -accel kvm -accel tcg )
+else CMD+=( -accel tcg )
+fi
+if [[ "${HEADLESS}" -eq 1 ]]; then CMD+=( -display none )
+elif [[ "$(uname -s)" == "Darwin" ]]; then CMD+=( -display cocoa )
+else CMD+=( -display gtk )
+fi
+if [[ "${FW}" == "UEFI" ]]; then
+  CMD+=( -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}"
+         -drive "if=pflash,format=raw,file=${VARS_LOCAL}" )
+fi
+
+if [[ "${PLAYER}" == "print" ]]; then
+  printf 'READY overlay=%s\n' "${OVERLAY}"
+  printf 'CMD:'; printf ' %q' "${CMD[@]}"; printf '\n'
+  exit 0
+fi
+
+echo "Starting QEMU. Close the window to stop the VM (NAS master unchanged)."
+exec "${CMD[@]}"
